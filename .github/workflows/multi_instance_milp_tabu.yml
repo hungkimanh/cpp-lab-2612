@@ -1,6 +1,7 @@
 # Source files are never patched. MILP.py exports the model; CPLEX CLI solves it.
 # Prerequisite for MILP: repository secret CPLEX_STUDIO_ARCHIVE_URL pointing to
-# a private HTTPS .tar.gz of a licensed Linux x86-64 CPLEX Studio installation.
+# a private HTTPS .tar.gz of a licensed Linux x86-64 CPLEX Studio installation,
+# or IBM's Linux x86-64 installer (.bin), which the job installs silently.
 # Archive layout: CPLEX_Studio2211/cplex/bin/x86-64_linux/cplex (and its libraries).
 # Do not upload the proprietary archive as an Actions artifact or commit it.
 # Tabu routing is sequential; --threads configures CP-SAT workers from the
@@ -18,7 +19,9 @@
 # Instance/Instance/U_10_*_pd.txt,Instance/Instance/U_15_*_pd.txt,Instance/Instance/U_20_*_pd.txt
 # A final job joins lightweight result artifacts into comparison/milp_vs_tabu.csv.
 # Paper comparisons use the local Results CSVs and verified original customer data.
-name: Instances - MILP and Tabu (1 hour per solver)
+# The matrix/job key "Tabu" is kept for artifact and CSV compatibility; it runs
+# the heuristic pdp_solver with the --algorithm selected below.
+name: Instances - MILP and heuristic (5 hours per solver)
 
 on:
   workflow_dispatch:
@@ -39,9 +42,18 @@ on:
         default: border
         options: [center, border, outside]
       seed:
-        description: 'Positive integer run number for Tabu'
+        description: 'Positive integer run number for the heuristic'
         type: string
         default: '1'
+      algorithm:
+        description: 'Heuristic variant passed to pdp_solver --algorithm'
+        type: choice
+        default: adaptive
+        options: [adaptive, corrected, memetic, full]
+      truck_capacity:
+        description: 'Truck capacity M_T for both solvers; blank keeps the default 50 (never binding up to 20 customers)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -192,9 +204,9 @@ jobs:
     name: '${{ matrix.solver }} - ${{ matrix.instance }}'
     needs: prepare
     runs-on: ubuntu-22.04
-    # Setup/export are outside the solver's 3600-second budget. Reserve time
+    # Setup/export are outside the solver's 18000-second budget. Reserve time
     # for a 20-customer model export and for publishing results after a failure.
-    timeout-minutes: 150
+    timeout-minutes: 358
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(needs.prepare.outputs.max_parallel_jobs) }}
@@ -205,8 +217,10 @@ jobs:
       NORMALIZED_SHA256: ${{ matrix.normalized_sha256 }}
       DEPOT: ${{ inputs.depot }}
       RUN_SEED: ${{ inputs.seed }}
+      ALGORITHM: ${{ inputs.algorithm }}
+      TRUCK_CAP: ${{ inputs.truck_capacity }}
       SOLVER: ${{ matrix.solver }}
-      TIME_LIMIT: '3600'
+      TIME_LIMIT: '18000'
       OR_TOOLS_URL: https://github.com/google/or-tools/releases/download/v9.11/or-tools_amd64_ubuntu-22.04_cpp_v9.11.4210.tar.gz
       PYTHONUNBUFFERED: '1'
     defaults:
@@ -261,6 +275,11 @@ jobs:
               raise SystemExit('Seed must be an integer in 1..1000000.')
           if os.environ['DEPOT'] not in {'center', 'border', 'outside'}:
               raise SystemExit('Invalid depot.')
+          if os.environ['ALGORITHM'] not in {'adaptive', 'corrected', 'memetic', 'full'}:
+              raise SystemExit('Invalid heuristic algorithm.')
+          truck_cap = os.environ.get('TRUCK_CAP', '')
+          if truck_cap and (not truck_cap.isdigit() or not 1 <= int(truck_cap) <= 1000):
+              raise SystemExit('Truck capacity must be blank or an integer in 1..1000.')
           print(f'Original instance: {original.relative_to(root)}; customers: {len(rows)}')
           print(f'Shared normalized input: {path}; SHA-256: {os.environ["NORMALIZED_SHA256"]}')
           # Artifact contains both the exact source bytes and the exact bytes
@@ -279,7 +298,9 @@ jobs:
             echo "solver=$SOLVER"
             echo "cpu_count=$cpu_count"
             echo "time_limit=$TIME_LIMIT"
-            echo 'Tabu CP-SAT workers=4 (source constant); routing search=sequential'
+            echo "heuristic_algorithm=$ALGORITHM"
+            echo "truck_capacity=${TRUCK_CAP:-default}"
+            echo "heuristic CP-SAT workers=$cpu_count (--threads); routing search=sequential"
             uname -a
             python --version
             free -h
@@ -336,9 +357,30 @@ jobs:
           python -m pip install --disable-pip-version-check docplex==2.32.264
           cplex_dir="$RUNNER_TEMP/cplex-studio"
           mkdir -p "$cplex_dir"
+          download="$RUNNER_TEMP/cplex-download"
           curl --fail --silent --show-error --location --retry 3 \
-            "$CPLEX_ARCHIVE_URL" -o "$RUNNER_TEMP/cplex-studio.tar.gz"
-          tar -xzf "$RUNNER_TEMP/cplex-studio.tar.gz" -C "$cplex_dir"
+            "$CPLEX_ARCHIVE_URL" -o "$download"
+          # The secret may point to either a .tar.gz of an installed CPLEX Studio
+          # or IBM's Linux x86-64 installer (.bin), which is installed silently here.
+          magic=$(head -c 4 "$download" | od -An -tx1 | tr -d ' \n')
+          case "$magic" in
+            1f8b*)
+              tar -xzf "$download" -C "$cplex_dir" ;;
+            2321*|7f454c46)
+              echo 'Downloaded file is the IBM installer; running a silent install.'
+              chmod +x "$download"
+              "$download" -i silent -DLICENSE_ACCEPTED=TRUE \
+                -DUSER_INSTALL_DIR="$cplex_dir/CPLEX_Studio" > "$RUNNER_TEMP/cplex-install.log" 2>&1 \
+                || { tail -n 50 "$RUNNER_TEMP/cplex-install.log"; echo '::error::Silent CPLEX installation failed.'; exit 1; }
+              tail -n 5 "$RUNNER_TEMP/cplex-install.log" ;;
+            3c*)
+              echo '::error::The CPLEX URL returned an HTML page, not a file. For Google Drive use https://drive.usercontent.google.com/download?id=FILE_ID&export=download&confirm=t and share the file as "Anyone with the link".'
+              exit 1 ;;
+            *)
+              echo "::error::Unrecognised CPLEX download (first bytes: $magic). Expected a .tar.gz or the Linux x86-64 .bin installer."
+              exit 1 ;;
+          esac
+          rm -f "$download"
           mapfile -t binaries < <(find "$cplex_dir" -type f -path '*/cplex/bin/x86-64_linux/cplex')
           if [[ ${#binaries[@]} -ne 1 ]]; then
             echo '::error::Archive must contain exactly one Linux CPLEX executable and its installation libraries.'
@@ -355,21 +397,30 @@ jobs:
 
       - name: Export the existing MILP model without solving
         if: matrix.solver == 'MILP'
-        timeout-minutes: 45
+        timeout-minutes: 20
         run: |
           python -u MILP.py "$INSTANCE_PATH" --depot "$DEPOT" --time "$TIME_LIMIT" \
+            ${TRUCK_CAP:+--truck-capacity "$TRUCK_CAP"} \
             --no-solve --export-lp results/milp_model.lp 2>&1 | tee results/model_build.log
 
-      - name: Solve MILP with all visible CPUs and 3600-second limit
+      - name: Solve MILP with all visible CPUs and 18000-second limit
         if: matrix.solver == 'MILP'
-        timeout-minutes: 65
+        timeout-minutes: 310
         run: |
           # CLI avoids MILP.py's fixed Python threads=8 without modifying code.
+          # An .lp file carries no parameters, so the memory caps MILP.py sets
+          # through docplex must be repeated here. Without them the branch-and-
+          # bound tree exhausts the runner RAM on 15-20 customers and the job
+          # dies with no result. Nodes are compressed to disk, and at the cap
+          # CPLEX stops cleanly with its incumbent and best bound.
           cat > results/cplex_commands.txt <<EOF
           read "results/milp_model.lp"
           set threads $CPU_COUNT
           set clocktype 2
           set timelimit $TIME_LIMIT
+          set workmem 4096
+          set mip strategy file 3
+          set mip limits treememory 12000
           write "results/cplex_parameters.prm"
           optimize
           display solution objective
@@ -378,7 +429,7 @@ jobs:
           EOF
           set +e
           started=$(date +%s)
-          timeout --signal=TERM --kill-after=30s 3780s \
+          timeout --signal=TERM --kill-after=30s 18180s \
             stdbuf -oL -eL "$CPLEX_BIN" < results/cplex_commands.txt 2>&1 | tee results/milp.log
           codes=("${PIPESTATUS[@]}")
           set -e
@@ -388,9 +439,9 @@ jobs:
           # Semantic result checks run in the summary step, including when this
           # process exits 0 on a CPLEX license/model error.
 
-      - name: Run existing Tabu solver with 3600-second budget
+      - name: Run the heuristic solver with 18000-second budget
         if: matrix.solver == 'Tabu'
-        timeout-minutes: 65
+        timeout-minutes: 310
         run: |
           case "$DEPOT" in
             center) depot_mode=0 ;;
@@ -400,9 +451,11 @@ jobs:
           set +e
           started=$(date +%s)
           # Grace allows an in-flight LSP/ALNS call and final validation to finish.
-          timeout --signal=TERM --kill-after=30s 3780s \
+          timeout --signal=TERM --kill-after=30s 18180s \
             stdbuf -oL -eL ./pdp_solver "$INSTANCE_PATH" --depot "$depot_mode" \
               --run "$RUN_SEED" --time "$TIME_LIMIT" --threads "$CPU_COUNT" \
+              --algorithm "$ALGORITHM" ${TRUCK_CAP:+--truck-cap "$TRUCK_CAP"} \
+              --history-output results/history.json \
               --encoding-output results/tabu_encoding.txt 2>&1 | tee results/tabu.log
           codes=("${PIPESTATUS[@]}")
           set -e
@@ -460,11 +513,18 @@ jobs:
               'normalized_input_sha256': os.environ.get('NORMALIZED_SHA256'),
               'commit': os.environ['GITHUB_SHA'], 'depot': os.environ['DEPOT'],
               'customers': os.environ.get('CUSTOMERS'),
-              'available_cpus': os.environ.get('CPU_COUNT'), 'time_limit_seconds': 3600,
+              'available_cpus': os.environ.get('CPU_COUNT'),
+              'time_limit_seconds': int(os.environ['TIME_LIMIT']),
               'process_seconds': int(seconds.read_text()) if seconds.exists() else None,
               'exit_code': int(code.read_text()) if code.exists() else None,
               'status': 'not_completed_or_started', 'objective': None,
               'tabu_seed': os.environ['RUN_SEED'] if solver == 'Tabu' else None,
+              'algorithm': os.environ['ALGORITHM'] if solver == 'Tabu' else None,
+              'truck_capacity': os.environ.get('TRUCK_CAP') or None,
+              # MILP only: CPLEX lower bound and relative gap at termination.
+              'best_bound': None, 'cplex_gap_pct': None, 'gap_to_bound_pct': None,
+              # Heuristic only: best verified objective found within 150 seconds.
+              'checkpoint_150_objective': None,
           }
           errors = []
           sol = Path('results/milp_solution.sol')
@@ -472,8 +532,16 @@ jobs:
               metrics['status'] = 'watchdog_timeout' if metrics['exit_code'] in (124, 137) else 'process_failed'
               errors.append(f"Solver process exit code {metrics['exit_code']}")
           elif metrics['exit_code'] == 0 and solver == 'MILP':
+              # Time or memory limit without an incumbent, or proven infeasible.
               no_incumbent = bool(re.search(
-                  r'MIP - (?:Time limit exceeded, no integer solution|Integer infeasible)', text))
+                  r'MIP - (?:[^\n]*limit exceeded, no integer solution|Integer infeasible)', text))
+              # CPLEX prints the bound whenever it stops before proving optimality,
+              # e.g. "Current MIP best bound =  1.45e+02 (gap = 38.07, 20.75%)".
+              bounds = re.findall(r'Current MIP best bound\s*=\s*([-+0-9.eE]+)'
+                                  r'\s*\(gap\s*=\s*([-+0-9.eE]+),\s*([-+0-9.eE]+)%\)', text)
+              if bounds:
+                  metrics['best_bound'] = float(bounds[-1][0])
+                  metrics['cplex_gap_pct'] = float(bounds[-1][2])
               # Error 1217 is expected ONLY when an otherwise successful search
               # has no incumbent to display/write. Every other CPLEX error fails.
               error_codes = re.findall(r'CPLEX Error\s+(\d+)', text)
@@ -487,16 +555,23 @@ jobs:
                       metrics['cplex_solution_header'] = header.attrib
                       if not math.isfinite(metrics['objective']):
                           errors.append('CPLEX objective is not finite.')
+                      # A proven optimum prints no bound line: bound = objective
+                      # (within CPLEX's default relative gap tolerance 1e-4).
+                      if metrics['best_bound'] is None and 'optimal' in metrics['status'].lower():
+                          metrics['best_bound'] = metrics['objective']
+                          metrics['cplex_gap_pct'] = 0.0
                   except (ET.ParseError, AttributeError, KeyError, ValueError) as exc:
                       errors.append(f'Invalid CPLEX solution: {exc}')
               elif no_incumbent:
-                  metrics['status'] = 'time_limit_no_incumbent' if 'Time limit exceeded' in text else 'infeasible'
+                  metrics['status'] = ('time_limit_no_incumbent' if 'Time limit exceeded' in text
+                                       else 'memory_limit_no_incumbent' if 'emory limit exceeded' in text
+                                       else 'infeasible')
               else:
                   errors.append('No CPLEX solution or recognized no-incumbent termination.')
               required = [
                   f"New value for default parallel thread count: {os.environ['CPU_COUNT']}",
                   'New value for type of clock used to measure time: 2',
-                  'New value for time limit in seconds: 3600',
+                  f"New value for time limit in seconds: {os.environ['TIME_LIMIT']}",
               ]
               if any(value not in text for value in required):
                   errors.append('CPLEX did not confirm the required CPU/time settings.')
@@ -520,6 +595,16 @@ jobs:
                   metrics['status'] = 'no_feasible_solution'
               else:
                   errors.append('Tabu has no verified final result.')
+              history = Path('results/history.json')
+              if history.exists():
+                  try:
+                      record = json.loads(history.read_text())
+                      metrics['checkpoint_150_objective'] = record.get('checkpoint_objective')
+                      metrics['search_statistics'] = {key: record.get(key) for key in (
+                          'evaluations', 'cp_calls', 'cache_hits', 'fallbacks', 'warm_reuses',
+                          'adaptive_refinements', 'waiting_escapes')}
+                  except (OSError, ValueError) as exc:
+                      errors.append(f'Invalid heuristic history: {exc}')
           audit_file = results / 'audit' / 'audit.json'
           if metrics['objective'] is not None:
               if not audit_file.exists():
@@ -534,6 +619,10 @@ jobs:
                       metrics['solver_reported_objective'] = metrics['objective']
                       metrics['objective'] = float(verified['objective'])
                       metrics['physical_audit_valid'] = True
+                      bound = metrics['best_bound']
+                      if bound is not None and metrics['objective'] > 0:
+                          metrics['gap_to_bound_pct'] = round(
+                              100 * (metrics['objective'] - bound) / metrics['objective'], 6)
                   except (KeyError, TypeError, ValueError) as exc:
                       errors.append(f'Invalid independent physical audit: {exc}')
           metrics['errors'] = errors
@@ -542,7 +631,8 @@ jobs:
           (results / 'result.json').write_text(json.dumps(metrics, indent=2) + '\n')
           lines = [f'## {solver}', '', '| Metric | Value |', '|---|---|']
           for key in ('instance', 'depot', 'customers', 'available_cpus', 'time_limit_seconds',
-                      'process_seconds', 'exit_code', 'status', 'objective'):
+                      'process_seconds', 'exit_code', 'status', 'objective', 'best_bound',
+                      'gap_to_bound_pct', 'checkpoint_150_objective', 'algorithm', 'truck_capacity'):
               lines.append(f"| {key} | {str(metrics.get(key)).replace('|', '/')} |")
           if errors:
               lines.extend(['', 'Validation errors:', *[f'- {error}' for error in errors]])
@@ -550,9 +640,10 @@ jobs:
               lines.extend(['', 'Last log lines:', '```', '\n'.join(text.splitlines()[-35:]), '```'])
           else:
               lines.extend(['', 'No solver log; inspect setup/build steps for errors.'])
-          lines.extend(['', 'Full logs, input, model/solution and Tabu encoding are in the job artifact.',
-                        'Tabu routing is sequential; CP-SAT receives the runner CPU count through --threads.',
-                        'The 3600-second solver limits exclude dependency setup and MILP model export.',
+          lines.extend(['', 'Full logs, input, model/solution and heuristic encoding are in the job artifact.',
+                        'Heuristic routing is sequential; CP-SAT receives the runner CPU count through --threads.',
+                        'gap_to_bound_pct = 100 * (audited objective - CPLEX best bound) / audited objective.',
+                        'The 18000-second solver limits exclude dependency setup and MILP model export.',
                         'Audit timelines and explicit objective arithmetic are included under results/audit/.'])
           summary = '\n'.join(lines) + '\n'
           Path('results/summary.md').write_text(summary)
@@ -594,6 +685,9 @@ jobs:
       PREPARE_ARTIFACT: ${{ needs.prepare.outputs.normalized_artifact }}
       DEPOT: ${{ inputs.depot }}
       RUN_SEED: ${{ inputs.seed }}
+      ALGORITHM: ${{ inputs.algorithm }}
+      TRUCK_CAP: ${{ inputs.truck_capacity }}
+      TIME_LIMIT: '18000'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -756,6 +850,10 @@ jobs:
                   return result
               customers, beta, number = int(match[1]), canonical_number(match[2]), int(match[3])
               result.update(paper_beta=beta, paper_instance_number=number)
+              if os.environ.get('TRUCK_CAP'):
+                  result.update(paper_match_status='truck_capacity_override',
+                                paper_match_note='The paper assumes a nonbinding truck capacity.')
+                  return result
               expected_signature = signatures.get((customers, beta, number))
               if expected_signature is None:
                   result['paper_match_note'] = 'The downloaded small-instance tables cover n=10/15/20, beta=0.5/1.0/1.5, Num=1..5.'
@@ -826,7 +924,8 @@ jobs:
                       'instance': entry['instance'], 'solver': entry['solver'],
                       'normalized_input_sha256': entry['normalized_sha256'],
                       'depot': os.environ['DEPOT'], 'commit': os.environ['GITHUB_SHA'],
-                      'run_id': run_id, 'run_attempt': attempt, 'time_limit_seconds': 3600,
+                      'run_id': run_id, 'run_attempt': attempt,
+                      'time_limit_seconds': int(os.environ['TIME_LIMIT']),
                   }
                   if any(data.get(key) != value for key, value in expected.items()):
                       raise ValueError('Result metadata differs from the selected instance/run.')
@@ -866,6 +965,13 @@ jobs:
                   'milp_objective': milp.get('objective'), 'tabu_objective': tabu.get('objective'),
                   'milp_solver_reported_objective': milp.get('solver_reported_objective'),
                   'tabu_solver_reported_objective': tabu.get('solver_reported_objective'),
+                  'heuristic_algorithm': os.environ['ALGORITHM'],
+                  'truck_capacity': os.environ.get('TRUCK_CAP') or 'default',
+                  'milp_best_bound': milp.get('best_bound'),
+                  'milp_cplex_gap_pct': milp.get('cplex_gap_pct'),
+                  'milp_gap_to_bound_pct': milp.get('gap_to_bound_pct'),
+                  'tabu_gap_to_milp_bound_pct': None,
+                  'tabu_checkpoint_150_objective': tabu.get('checkpoint_150_objective'),
                   'tabu_minus_milp': None, 'tabu_vs_milp_pct': None, 'best_method': 'not_compared',
                   'milp_status': milp['status'], 'tabu_status': tabu['status'],
                   'milp_process_seconds': milp.get('process_seconds'),
@@ -876,7 +982,7 @@ jobs:
                   'milp_errors': '; '.join(milp.get('errors', [])),
                   'tabu_errors': '; '.join(tabu.get('errors', [])),
                   'milp_run_attempt': milp.get('run_attempt'), 'tabu_run_attempt': tabu.get('run_attempt'),
-                  'time_limit_seconds': 3600, 'commit': os.environ['GITHUB_SHA'], 'run_id': run_id,
+                  'time_limit_seconds': int(os.environ['TIME_LIMIT']), 'commit': os.environ['GITHUB_SHA'], 'run_id': run_id,
                   'normalized_input_sha256': pair['MILP']['normalized_sha256'],
               }
               row.update(paper_result(pair['MILP']))
@@ -888,6 +994,10 @@ jobs:
                               relative_difference = (data['objective'] - reference) / reference * 100
                               if math.isfinite(relative_difference):
                                   row[f'{solver}_vs_paper_{baseline}_pct'] = round(relative_difference, 6)
+              bound = milp.get('best_bound')
+              if usable(tabu, 'Tabu') and bound is not None and tabu['objective'] > 0:
+                  row['tabu_gap_to_milp_bound_pct'] = round(
+                      100 * (tabu['objective'] - bound) / tabu['objective'], 6)
               if usable(milp, 'MILP') and usable(tabu, 'Tabu'):
                   difference = tabu['objective'] - milp['objective']
                   row['tabu_minus_milp'] = round(difference, 6)
@@ -916,7 +1026,7 @@ jobs:
               'Comparison fields are blank/not_compared unless both results are usable.\n'
               'Missing objectives stay blank, never zero. Inspect statuses and errors.\n'
               'process_seconds excludes dependency setup and MILP model export.\n'
-              'Each solver keeps its 3600-second budget and existing CPU settings.\n'
+              'Each solver keeps its 18000-second budget and existing CPU settings.\n'
               'Reruns use the newest available result per solver since the prepare attempt; '
               'the two run_attempt columns identify the attempts actually used.\n'
               'Paper sources: local Results/Truck-and-Drone (Limited Drone Fleet) CSVs.\n'
@@ -929,6 +1039,11 @@ jobs:
               'PD variants, modified all_d data and instances absent from the published tables keep paper fields blank; '
               'see paper_match_status and paper_match_note. Missing/invalid reference files are also reported there.\n'
               'Paper MILP values may be incumbents rather than optima; paper_milp_gap records the published gap.\n'
+              'Columns named tabu_* hold the heuristic run with heuristic_algorithm.\n'
+              'milp_best_bound = CPLEX lower bound at termination (equals the objective when proven optimal).\n'
+              'milp_cplex_gap_pct = gap printed by CPLEX against its raw incumbent.\n'
+              'milp_gap_to_bound_pct / tabu_gap_to_milp_bound_pct = 100 * (audited objective - milp_best_bound) / audited objective.\n'
+              'tabu_checkpoint_150_objective = best heuristic objective found within the first 150 seconds.\n'
           )
           (output / 'README.txt').write_text(notes, encoding='utf-8')
           compared = sum(row['best_method'] != 'not_compared' for row in rows)

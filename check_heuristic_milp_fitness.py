@@ -155,11 +155,13 @@ def build_fixed_timing_model(inst, routes, time_limit):
         returned = model.continuous_var(lb=0, name=f"dr_ret_{d}_{r}")
         event_by_sortie[d, r] = (depart, arrive, returned)
         max_release = max(inst.nodes[pkg].release for pkg in packages)
-        model.add_constraint(depart >= max_release + inst.drone_load)
+        # Same convention as MILP.py (drone_seq / first_drone_load) and
+        # pdp_fitness.cpp (droneAvail starts at -depotDroneLoadTime): the
+        # depot loading time delta' separates consecutive sorties of one drone
+        # only; a sortie may leave as soon as its packages are released.
+        model.add_constraint(depart >= max_release)
         if r > 1:
             model.add_constraint(depart >= event_by_sortie[d, r - 1][2] + inst.drone_load)
-        else:
-            model.add_constraint(depart >= inst.drone_load)
         model.add_constraint(arrive == depart + inst.drone_time[0][node])
         model.add_constraint(returned == arrive + inst.resupply_time + inst.drone_time[node][0])
         model.add_constraint(returned - depart <= inst.drone_endurance)

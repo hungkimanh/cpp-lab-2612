@@ -13,6 +13,7 @@
  *   --run K         run number / random seed
  *   --time T        total time limit in seconds
  *   --truck-cap Q   override truck capacity for experiments
+ *   --trucks K      override the number of trucks (default 2)
  *   --drones D      override the number of available drones
  *   --check-diverse  evaluate the built-in U_10 multi-trip test fixture
  */
@@ -115,7 +116,7 @@ int main(int argc, char* argv[]) {
 
     if (argc < 2) {
         cerr << "Usage: " << argv[0] << " <instance_file> [--depot 0|1|2]"
-             << " [--iter N] [--lsp T] [--run K] [--time T]\n";
+             << " [--iter N] [--lsp T] [--run K] [--time T] [--trucks K] [--drones D]\n";
         return 1;
     }
 
@@ -127,6 +128,7 @@ int main(int argc, char* argv[]) {
     double timeLimit = -1.0;
     int truckCapacityOverride = -1;
     int numDronesOverride = -1;
+    int numTrucksOverride = -1;
     string encodingOutput;
     bool checkDiverse = false;
     int droneCapacityOverride = 0;
@@ -142,7 +144,7 @@ int main(int argc, char* argv[]) {
         }
         if ((arg == "--depot" || arg == "--iter" || arg == "--lsp" ||
              arg == "--run"   || arg == "--time" || arg == "--truck-cap" ||
-             arg == "--drones" || arg == "--encoding-output" || arg == "--algorithm" ||
+             arg == "--drones" || arg == "--trucks" || arg == "--encoding-output" || arg == "--algorithm" ||
              arg == "--history-output" || arg == "--threads" || arg == "--drone-cap" ||
              arg == "--certificate-bound") && i + 1 < argc) {
             istringstream ss(argv[++i]);
@@ -153,6 +155,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--time")  ss >> timeLimit;
             else if (arg == "--truck-cap") ss >> truckCapacityOverride;
             else if (arg == "--drones") ss >> numDronesOverride;
+            else if (arg == "--trucks") ss >> numTrucksOverride;
             else if (arg == "--encoding-output") encodingOutput = argv[i];
             else if (arg == "--history-output") historyOutput = argv[i];
             else if (arg == "--algorithm") algorithm = argv[i];
@@ -168,6 +171,7 @@ int main(int argc, char* argv[]) {
     if (algorithm != "corrected" && algorithm != "adaptive" && algorithm != "memetic" && algorithm != "full") {
         cerr << "--algorithm must be corrected, adaptive, memetic or full\n"; return 1;
     }
+    if (numTrucksOverride == 0 || numTrucksOverride < -1) { cerr << "--trucks must be at least 1\n"; return 1; }
     if (workers < 1 || droneCapacityOverride < 0) { cerr << "Invalid resource setting\n"; return 1; }
     if (depotMode < 0 || depotMode > 2) {
         cerr << "Invalid --depot value: " << depotMode << " (expected 0, 1, or 2)\n";
@@ -188,6 +192,7 @@ int main(int argc, char* argv[]) {
     data.allowC1CarryAcrossDepot = data.truckCapacity >= data.numCustomers &&
         all_of(data.nodeTypes.begin()+1,data.nodeTypes.end(),[](const string& type) { return type=="D"; });
     if (numDronesOverride >= 0) data.numDrones = numDronesOverride;
+    if (numTrucksOverride > 0) data.numTrucks = numTrucksOverride;
     data.droneCapacity = droneCapacityOverride;
     data.lspWorkers = workers;
     showPDPInfo(data);

@@ -187,6 +187,15 @@ def build_milp(
         return build_paper_milp(inst, Model, time_limit or 3600, log_output)
     mdl = Model(name="truck_drone_resupply_pdp")
     mdl.context.cplex_parameters.threads = 8
+    # Safety net: an unbounded search tree previously exhausted the whole
+    # runner's RAM on 15+ customer instances, crashing the process before any
+    # incumbent could be returned (unlike a time limit, which stops cleanly
+    # and keeps the best solution found). Compressed node files on disk let
+    # CPLEX keep searching well past in-RAM capacity; the tree-memory ceiling
+    # (comfortably below a 16GB runner) makes it stop gracefully instead.
+    mdl.context.cplex_parameters.workmem = 4096
+    mdl.context.cplex_parameters.mip.strategy.file = 3
+    mdl.context.cplex_parameters.mip.limits.treememory = 12000
     if time_limit is not None and time_limit > 0:
         mdl.set_time_limit(time_limit)
     mdl.context.solver.log_output = log_output
@@ -833,9 +842,30 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--no-solve", action="store_true", help="Only build/export the model")
     parser.add_argument("--quiet", action="store_true", help="Disable CPLEX log output")
     parser.add_argument("--polish-time", type=float, default=30.0, help="Seconds to normalize timing after fixing incumbent binaries; 0 disables")
+    # Fleet overrides for benchmark variants (e.g. 1 truck / 1 drone) and for
+    # experiments where truck capacity actually binds. Keep pdp_solver in step:
+    # --trucks, --drones, --truck-cap and --drone-cap there.
+    parser.add_argument("--trucks", type=int, default=None, help="Number of trucks (default 2)")
+    parser.add_argument("--drones", type=int, default=None, help="Number of drones (default 2)")
+    parser.add_argument("--truck-capacity", type=int, default=None, help="Truck capacity M_T in packages (default 50)")
+    parser.add_argument("--drone-capacity", type=int, default=None, help="Drone capacity M_D in packages (default 2; 10 above 20 customers)")
     args = parser.parse_args(list(argv) if argv is not None else None)
+    for name, minimum in (("trucks", 1), ("drones", 0), ("truck_capacity", 1), ("drone_capacity", 1)):
+        value = getattr(args, name)
+        if value is not None and value < minimum:
+            parser.error(f"--{name.replace('_', '-')} must be at least {minimum}")
 
     inst = read_instance(args.instance, args.depot)
+    if args.trucks is not None:
+        inst.num_trucks = args.trucks
+    if args.drones is not None:
+        inst.num_drones = args.drones
+    if args.truck_capacity is not None:
+        inst.truck_capacity = args.truck_capacity
+    if args.drone_capacity is not None:
+        inst.drone_capacity = args.drone_capacity
+    print(f"Fleet: {inst.num_trucks} trucks (capacity {inst.truck_capacity}), "
+          f"{inst.num_drones} drones (capacity {inst.drone_capacity})")
     mdl = build_milp(inst, time_limit=args.time, log_output=not args.quiet, max_truck_trips=args.max_truck_trips)
     if args.mipgap is not None:
         mdl.parameters.mip.tolerances.mipgap = args.mipgap
