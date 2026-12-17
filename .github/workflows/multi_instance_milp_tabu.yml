@@ -358,11 +358,24 @@ jobs:
           cplex_dir="$RUNNER_TEMP/cplex-studio"
           mkdir -p "$cplex_dir"
           download="$RUNNER_TEMP/cplex-download"
-          curl --fail --silent --show-error --location --retry 3 \
+          cookies="$RUNNER_TEMP/cplex-cookies.txt"
+          curl --fail --silent --show-error --location --retry 3 -c "$cookies" -b "$cookies" \
             "$CPLEX_ARCHIVE_URL" -o "$download"
           # The secret may point to either a .tar.gz of an installed CPLEX Studio
           # or IBM's Linux x86-64 installer (.bin), which is installed silently here.
           magic=$(head -c 4 "$download" | od -An -tx1 | tr -d ' \n')
+          # Google Drive serves large files behind a virus-scan warning form;
+          # follow that form once. The rebuilt URL is masked in the public log.
+          if [[ "$magic" == 3c* && "$CPLEX_ARCHIVE_URL" == *google.com* ]]; then
+            if confirm_url=$(python3 scripts/gdrive_confirm_url.py "$download"); then
+              echo "::add-mask::$confirm_url"
+              echo 'Google Drive virus-scan warning detected; following the confirmation form.'
+              curl --fail --silent --show-error --location --retry 3 -c "$cookies" -b "$cookies" \
+                "$confirm_url" -o "$download"
+              magic=$(head -c 4 "$download" | od -An -tx1 | tr -d ' \n')
+            fi
+          fi
+          rm -f "$cookies"
           case "$magic" in
             1f8b*)
               tar -xzf "$download" -C "$cplex_dir" ;;
