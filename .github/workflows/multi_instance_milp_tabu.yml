@@ -54,6 +54,10 @@ on:
         description: 'Truck capacity M_T for both solvers; blank keeps the default 50 (never binding up to 20 customers)'
         type: string
         default: ''
+      heuristic_time_limit:
+        description: 'Heuristic time budget in seconds (60-18000); blank = 18000, same as MILP. Pina-Pardo et al. (2024) used 3600'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -221,6 +225,7 @@ jobs:
       TRUCK_CAP: ${{ inputs.truck_capacity }}
       SOLVER: ${{ matrix.solver }}
       TIME_LIMIT: '18000'
+      HEURISTIC_TIME: ${{ inputs.heuristic_time_limit || '18000' }}
       OR_TOOLS_URL: https://github.com/google/or-tools/releases/download/v9.11/or-tools_amd64_ubuntu-22.04_cpp_v9.11.4210.tar.gz
       PYTHONUNBUFFERED: '1'
     defaults:
@@ -280,6 +285,9 @@ jobs:
           truck_cap = os.environ.get('TRUCK_CAP', '')
           if truck_cap and (not truck_cap.isdigit() or not 1 <= int(truck_cap) <= 1000):
               raise SystemExit('Truck capacity must be blank or an integer in 1..1000.')
+          heuristic_time = os.environ['HEURISTIC_TIME']
+          if not heuristic_time.isdigit() or not 60 <= int(heuristic_time) <= int(os.environ['TIME_LIMIT']):
+              raise SystemExit('Heuristic time limit must be blank or an integer in 60..18000 seconds.')
           print(f'Original instance: {original.relative_to(root)}; customers: {len(rows)}')
           print(f'Shared normalized input: {path}; SHA-256: {os.environ["NORMALIZED_SHA256"]}')
           # Artifact contains both the exact source bytes and the exact bytes
@@ -298,6 +306,7 @@ jobs:
             echo "solver=$SOLVER"
             echo "cpu_count=$cpu_count"
             echo "time_limit=$TIME_LIMIT"
+            echo "heuristic_time_limit=$HEURISTIC_TIME"
             echo "heuristic_algorithm=$ALGORITHM"
             echo "truck_capacity=${TRUCK_CAP:-default}"
             echo "heuristic CP-SAT workers=$cpu_count (--threads); routing search=sequential"
@@ -452,7 +461,7 @@ jobs:
           # Semantic result checks run in the summary step, including when this
           # process exits 0 on a CPLEX license/model error.
 
-      - name: Run the heuristic solver with 18000-second budget
+      - name: Run the heuristic solver with its time budget
         if: matrix.solver == 'Tabu'
         timeout-minutes: 310
         run: |
@@ -464,9 +473,9 @@ jobs:
           set +e
           started=$(date +%s)
           # Grace allows an in-flight LSP/ALNS call and final validation to finish.
-          timeout --signal=TERM --kill-after=30s 18180s \
+          timeout --signal=TERM --kill-after=30s "$(( HEURISTIC_TIME + 180 ))s" \
             stdbuf -oL -eL ./pdp_solver "$INSTANCE_PATH" --depot "$depot_mode" \
-              --run "$RUN_SEED" --time "$TIME_LIMIT" --threads "$CPU_COUNT" \
+              --run "$RUN_SEED" --time "$HEURISTIC_TIME" --threads "$CPU_COUNT" \
               --algorithm "$ALGORITHM" ${TRUCK_CAP:+--truck-cap "$TRUCK_CAP"} \
               --history-output results/history.json \
               --encoding-output results/tabu_encoding.txt 2>&1 | tee results/tabu.log
@@ -527,7 +536,7 @@ jobs:
               'commit': os.environ['GITHUB_SHA'], 'depot': os.environ['DEPOT'],
               'customers': os.environ.get('CUSTOMERS'),
               'available_cpus': os.environ.get('CPU_COUNT'),
-              'time_limit_seconds': int(os.environ['TIME_LIMIT']),
+              'time_limit_seconds': int(os.environ['HEURISTIC_TIME' if solver == 'Tabu' else 'TIME_LIMIT']),
               'process_seconds': int(seconds.read_text()) if seconds.exists() else None,
               'exit_code': int(code.read_text()) if code.exists() else None,
               'status': 'not_completed_or_started', 'objective': None,
@@ -536,8 +545,9 @@ jobs:
               'truck_capacity': os.environ.get('TRUCK_CAP') or None,
               # MILP only: CPLEX lower bound and relative gap at termination.
               'best_bound': None, 'cplex_gap_pct': None, 'gap_to_bound_pct': None,
-              # Heuristic only: best verified objective found within 150 seconds.
-              'checkpoint_150_objective': None,
+              # Heuristic only: best verified objective found within 150 seconds,
+              # and the elapsed time at which the final best solution was found.
+              'checkpoint_150_objective': None, 'time_to_best_seconds': None,
           }
           errors = []
           sol = Path('results/milp_solution.sol')
@@ -613,6 +623,9 @@ jobs:
                   try:
                       record = json.loads(history.read_text())
                       metrics['checkpoint_150_objective'] = record.get('checkpoint_objective')
+                      # history = [[elapsed_seconds, objective], ...] at each improvement.
+                      if record.get('history'):
+                          metrics['time_to_best_seconds'] = round(float(record['history'][-1][0]), 3)
                       metrics['search_statistics'] = {key: record.get(key) for key in (
                           'evaluations', 'cp_calls', 'cache_hits', 'fallbacks', 'warm_reuses',
                           'adaptive_refinements', 'waiting_escapes')}
@@ -645,7 +658,8 @@ jobs:
           lines = [f'## {solver}', '', '| Metric | Value |', '|---|---|']
           for key in ('instance', 'depot', 'customers', 'available_cpus', 'time_limit_seconds',
                       'process_seconds', 'exit_code', 'status', 'objective', 'best_bound',
-                      'gap_to_bound_pct', 'checkpoint_150_objective', 'algorithm', 'truck_capacity'):
+                      'gap_to_bound_pct', 'checkpoint_150_objective', 'time_to_best_seconds',
+                      'algorithm', 'truck_capacity'):
               lines.append(f"| {key} | {str(metrics.get(key)).replace('|', '/')} |")
           if errors:
               lines.extend(['', 'Validation errors:', *[f'- {error}' for error in errors]])
@@ -656,7 +670,8 @@ jobs:
           lines.extend(['', 'Full logs, input, model/solution and heuristic encoding are in the job artifact.',
                         'Heuristic routing is sequential; CP-SAT receives the runner CPU count through --threads.',
                         'gap_to_bound_pct = 100 * (audited objective - CPLEX best bound) / audited objective.',
-                        'The 18000-second solver limits exclude dependency setup and MILP model export.',
+                        'Solver time limits exclude dependency setup and MILP model export.',
+                        'time_to_best_seconds = elapsed time when the heuristic found its final best solution.',
                         'Audit timelines and explicit objective arithmetic are included under results/audit/.'])
           summary = '\n'.join(lines) + '\n'
           Path('results/summary.md').write_text(summary)
@@ -701,6 +716,7 @@ jobs:
       ALGORITHM: ${{ inputs.algorithm }}
       TRUCK_CAP: ${{ inputs.truck_capacity }}
       TIME_LIMIT: '18000'
+      HEURISTIC_TIME: ${{ inputs.heuristic_time_limit || '18000' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -938,7 +954,8 @@ jobs:
                       'normalized_input_sha256': entry['normalized_sha256'],
                       'depot': os.environ['DEPOT'], 'commit': os.environ['GITHUB_SHA'],
                       'run_id': run_id, 'run_attempt': attempt,
-                      'time_limit_seconds': int(os.environ['TIME_LIMIT']),
+                      'time_limit_seconds': int(os.environ['HEURISTIC_TIME' if entry['solver'] == 'Tabu'
+                                                        else 'TIME_LIMIT']),
                   }
                   if any(data.get(key) != value for key, value in expected.items()):
                       raise ValueError('Result metadata differs from the selected instance/run.')
@@ -985,6 +1002,8 @@ jobs:
                   'milp_gap_to_bound_pct': milp.get('gap_to_bound_pct'),
                   'tabu_gap_to_milp_bound_pct': None,
                   'tabu_checkpoint_150_objective': tabu.get('checkpoint_150_objective'),
+                  'tabu_time_to_best_seconds': tabu.get('time_to_best_seconds'),
+                  'tabu_time_limit_seconds': int(os.environ['HEURISTIC_TIME']),
                   'tabu_minus_milp': None, 'tabu_vs_milp_pct': None, 'best_method': 'not_compared',
                   'milp_status': milp['status'], 'tabu_status': tabu['status'],
                   'milp_process_seconds': milp.get('process_seconds'),
@@ -1057,6 +1076,9 @@ jobs:
               'milp_cplex_gap_pct = gap printed by CPLEX against its raw incumbent.\n'
               'milp_gap_to_bound_pct / tabu_gap_to_milp_bound_pct = 100 * (audited objective - milp_best_bound) / audited objective.\n'
               'tabu_checkpoint_150_objective = best heuristic objective found within the first 150 seconds.\n'
+              'tabu_time_to_best_seconds = elapsed seconds when the heuristic found its final best solution '
+              '(comparable to the TB column of Pina-Pardo et al., 2024).\n'
+              'tabu_time_limit_seconds = heuristic budget; time_limit_seconds = MILP budget.\n'
           )
           (output / 'README.txt').write_text(notes, encoding='utf-8')
           compared = sum(row['best_method'] != 'not_compared' for row in rows)
