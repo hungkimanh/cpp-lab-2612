@@ -102,10 +102,9 @@ def fix_decisions(model, routes):
             for v in sets["trucks"]:
                 for m in sets["truck_trips"]:
                     for p in sets["positions"]:
-                        for h in sets["customers"]:
-                            value = int((d, r, v, m, p, h) in drone_targets)
-                            var = data["w"][d, r, v, m, p, h]
-                            var.lb = var.ub = value
+                        value = int(any(target[:5] == (d, r, v, m, p) for target in drone_targets))
+                        var = data["w"][d, r, v, m, p]
+                        var.lb = var.ub = value
 
 
 def build_fixed_timing_model(inst, routes, time_limit):

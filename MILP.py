@@ -210,12 +210,23 @@ def build_milp(
     drones = list(range(inst.num_drones))
     trip_slots = list(range(1, max(1, len(c1_nodes)) + 1))
     big_m = 100000.0
+    n_customers = len(customers)
+
+    def slot_ok(m: int, p: int) -> bool:
+        # Trip m follows m-1 nonempty trips of the same truck, so it has at
+        # most n-m+1 stops. Later slots are fixed empty and get no constraints.
+        return p <= n_customers - m + 1
 
     y = mdl.binary_var_dict(
         ((v, m, p, i) for v in trucks for m in truck_trips for p in positions for i in customers),
         name="y",
     )
     used = mdl.binary_var_dict(((v, m, p) for v in trucks for m in truck_trips for p in positions), name="used")
+    for (v, m, p), var in used.items():
+        if not slot_ok(m, p):
+            var.ub = 0
+            for i in customers:
+                y[v, m, p, i].ub = 0
     trip_on = mdl.binary_var_dict(((v, m) for v in trucks for m in truck_trips), name="truck_trip")
     z = mdl.binary_var_dict(
         (
@@ -223,13 +234,14 @@ def build_milp(
             for v in trucks
             for m in truck_trips
             for p in positions[:-1]
+            if slot_ok(m, p + 1)
             for i in customers
             for j in customers
         ),
         name="z",
     )
     last = mdl.binary_var_dict(
-        ((v, m, p, i) for v in trucks for m in truck_trips for p in positions for i in customers),
+        ((v, m, p, i) for v in trucks for m in truck_trips for p in positions if slot_ok(m, p) for i in customers),
         name="last",
     )
 
@@ -256,18 +268,23 @@ def build_milp(
     )
     load_end = mdl.continuous_var_dict(((v, m) for v in trucks for m in truck_trips), lb=0, name="load_end")
 
+    # w[d,r,v,m,p] = 1: sortie r of drone d meets truck v at stop p of trip m.
+    # The rendezvous node is the customer y places at that stop, so no node
+    # index is needed: node-dependent flight times are sums over y.
     w = mdl.binary_var_dict(
         (
-            (d, r, v, m, p, h)
+            (d, r, v, m, p)
             for d in drones
             for r in trip_slots
             for v in trucks
             for m in truck_trips
             for p in positions
-            for h in customers
         ),
         name="w",
     )
+    for (d, r, v, m, p), var in w.items():
+        if not slot_ok(m, p):
+            var.ub = 0
     trip_used = mdl.binary_var_dict(((d, r) for d in drones for r in trip_slots), name="trip_used")
     dr_dep = mdl.continuous_var_dict(((d, r) for d in drones for r in trip_slots), lb=0, name="dr_dep")
     dr_arr = mdl.continuous_var_dict(((d, r) for d in drones for r in trip_slots), lb=0, name="dr_arr")
@@ -342,6 +359,8 @@ def build_milp(
     for v in trucks:
         for m in truck_trips:
             for p in positions[:-1]:
+                if not slot_ok(m, p + 1):
+                    continue
                 for i in customers:
                     for j in customers:
                         mdl.add_constraint(z[v, m, p, i, j] <= y[v, m, p, i], ctname=f"z1_{v}_{m}_{p}_{i}_{j}")
@@ -351,8 +370,10 @@ def build_milp(
     for v in trucks:
         for m in truck_trips:
             for p in positions:
+                if not slot_ok(m, p):
+                    continue
                 for i in customers:
-                    next_used = used[v, m, p + 1] if p < positions[-1] else 0
+                    next_used = used[v, m, p + 1] if slot_ok(m, p + 1) and p < positions[-1] else 0
                     mdl.add_constraint(last[v, m, p, i] <= y[v, m, p, i], ctname=f"last_y_{v}_{m}_{p}_{i}")
                     mdl.add_constraint(last[v, m, p, i] <= 1 - next_used, ctname=f"last_next_{v}_{m}_{p}_{i}")
                     mdl.add_constraint(last[v, m, p, i] >= y[v, m, p, i] - next_used, ctname=f"last_lb_{v}_{m}_{p}_{i}")
@@ -384,6 +405,8 @@ def build_milp(
 
             mdl.add_constraint(load_end[v, m] <= inst.truck_capacity * trip_on[v, m], ctname=f"load_end_cap_{v}_{m}")
             for p in positions:
+                if not slot_ok(m, p):
+                    continue
                 for i in customers:
                     mdl.add_constraint(load_end[v, m] >= load_after[v, m, p] - big_m * (1 - last[v, m, p, i]), ctname=f"load_end_lb_{v}_{m}_{p}_{i}")
                     mdl.add_constraint(load_end[v, m] <= load_after[v, m, p] + big_m * (1 - last[v, m, p, i]), ctname=f"load_end_ub_{v}_{m}_{p}_{i}")
@@ -405,6 +428,8 @@ def build_milp(
             for i in customers:
                 mdl.add_indicator(y[v, m, 1, i], arr[v, m, 1] == t0[v, m] + inst.truck_time[0][i], name=f"start_time_{v}_{m}_{i}")
             for p in positions:
+                if not slot_ok(m, p):
+                    continue
                 mdl.add_indicator(used[v, m, p], dep[v, m, p] >= arr[v, m, p] + inst.truck_service + inst.resupply_time * rs[v, m, p], name=f"service_rs_{v}_{m}_{p}")
                 mdl.add_constraint(
                     dep[v, m, p]
@@ -413,10 +438,14 @@ def build_milp(
                     ctname=f"plain_service_ub_{v}_{m}_{p}",
                 )
             for p in positions[:-1]:
+                if not slot_ok(m, p + 1):
+                    continue
                 for i in customers:
                     for j in customers:
                         mdl.add_indicator(z[v, m, p, i, j], arr[v, m, p + 1] == dep[v, m, p] + inst.truck_time[i][j], name=f"travel_{v}_{m}_{p}_{i}_{j}")
             for p in positions:
+                if not slot_ok(m, p):
+                    continue
                 for i in customers:
                     mdl.add_indicator(last[v, m, p, i], truck_ret[v, m] == dep[v, m, p] + inst.truck_time[i][0], name=f"return_{v}_{m}_{p}_{i}")
             mdl.add_indicator(trip_on[v, m], cmax >= truck_ret[v, m], name=f"truck_cmax_{v}_{m}")
@@ -425,14 +454,14 @@ def build_milp(
         for m in truck_trips:
             for p in positions:
                 mdl.add_constraint(
-                    mdl.sum(w[d, r, v, m, p, h] for d in drones for r in trip_slots for h in customers) == rs[v, m, p],
+                    mdl.sum(w[d, r, v, m, p] for d in drones for r in trip_slots) == rs[v, m, p],
                     ctname=f"rs_trip_assign_{v}_{m}_{p}",
                 )
 
     for d in drones:
         for r in trip_slots:
             mdl.add_constraint(
-                mdl.sum(w[d, r, v, m, p, h] for v in trucks for m in truck_trips for p in positions for h in customers) == trip_used[d, r],
+                mdl.sum(w[d, r, v, m, p] for v in trucks for m in truck_trips for p in positions) == trip_used[d, r],
                 ctname=f"one_trip_target_{d}_{r}",
             )
             if r > 1:
@@ -442,53 +471,88 @@ def build_milp(
                 mdl.add_indicator(trip_used[d, r], dr_dep[d, r] >= 0, name=f"first_drone_load_{d}_{r}")
             mdl.add_indicator(trip_used[d, r], dr_ret[d, r] - dr_dep[d, r] <= inst.drone_endurance, name=f"endurance_{d}_{r}")
 
+    # Release time of the C1 parcels brought by drone to a stop: a sortie
+    # meeting that stop cannot leave the depot before all of them exist.
+    slot_release = mdl.continuous_var_dict(
+        ((v, m, p) for v in trucks for m in truck_trips for p in positions if slot_ok(m, p)),
+        lb=0,
+        name="slot_release",
+    )
+    for (v, m, p), var in slot_release.items():
+        for i in c1_nodes:
+            mdl.add_constraint(var >= inst.nodes[i].release * b[v, m, p, i], ctname=f"slot_release_{v}_{m}_{p}_{i}")
+
     for d in drones:
         for r in trip_slots:
             for v in trucks:
                 for m in truck_trips:
                     for p in positions:
-                        for h in customers:
-                            mdl.add_constraint(w[d, r, v, m, p, h] <= y[v, m, p, h], ctname=f"target_node_{d}_{r}_{v}_{m}_{p}_{h}")
+                        if not slot_ok(m, p):
+                            continue
+                        ww = w[d, r, v, m, p]
+                        mdl.add_constraint(ww <= used[v, m, p], ctname=f"target_slot_{d}_{r}_{v}_{m}_{p}")
+                        # Exactly one y[v,m,p,h] is 1 when the slot is used, so
+                        # these sums are the flight times of the rendezvous node.
+                        fly_out = mdl.sum(inst.drone_time[0][h] * y[v, m, p, h] for h in customers)
+                        fly_back = mdl.sum(inst.drone_time[h][0] * y[v, m, p, h] for h in customers)
+                        # 1 if the node served at this stop receives its own
+                        # parcel from the drone (at most one C1 node per stop).
+                        own_here = mdl.sum(own_from_drone[v, m, p, i] for i in c1_nodes)
+                        mdl.add_indicator(ww, dr_dep[d, r] >= slot_release[v, m, p], name=f"dr_release_{d}_{r}_{v}_{m}_{p}")
+                        mdl.add_indicator(ww, dr_arr[d, r] - dr_dep[d, r] - fly_out == 0, name=f"dr_arr_{d}_{r}_{v}_{m}_{p}")
+                        mdl.add_indicator(ww, dr_arr[d, r] >= arr[v, m, p], name=f"dr_no_wait_truck_{d}_{r}_{v}_{m}_{p}")
+                        # If the node can be served with freight already onboard,
+                        # service precedes handover (the decoder's MD rule).
+                        mdl.add_constraint(
+                            dr_arr[d, r] >= arr[v, m, p] + inst.truck_service
+                            - big_m * (1 - ww + own_here),
+                            ctname=f"serve_before_receive_{d}_{r}_{v}_{m}_{p}",
+                        )
+                        mdl.add_indicator(ww, dr_ret[d, r] - dr_arr[d, r] - fly_back == inst.resupply_time, name=f"dr_ret_flight_{d}_{r}_{v}_{m}_{p}")
+                        mdl.add_indicator(ww, dep[v, m, p] >= dr_arr[d, r] + inst.resupply_time, name=f"sync_after_drone_{d}_{r}_{v}_{m}_{p}")
+                        mdl.add_constraint(
+                            dep[v, m, p] >= dr_arr[d, r] + inst.resupply_time + inst.truck_service
+                            - big_m * (2 - ww - own_here),
+                            ctname=f"own_receive_before_service_{d}_{r}_{v}_{m}_{p}",
+                        )
 
+    # Valid lower bounds on C_max. They remove no feasible schedule but give
+    # the LP relaxation a nonzero bound (it was 0, leaving a 100% gap).
+    tt = inst.truck_time
+    s = inst.truck_service
+    static_lb = 0.0
+    for i in customers:
+        static_lb = max(static_lb, tt[0][i] + s + tt[i][0])
+    for i in c1_nodes:
+        # Parcel i reaches the truck by depot loading (>= r_i + t_0i at i) or
+        # by a drone at some stop h; d_0h + t_hi >= d_0i because the truck
+        # (Manhattan, 30 km/h) is never faster than the drone (Euclid, 60 km/h).
+        reach = min(tt[0][i], inst.drone_time[0][i] + inst.resupply_time)
+        static_lb = max(static_lb, inst.nodes[i].release + reach + s + tt[i][0])
+    for p_node, dl_node in pair_map(inst).items():
+        static_lb = max(static_lb, tt[0][p_node] + s + tt[p_node][dl_node] + s + tt[dl_node][0])
+    mdl.add_constraint(cmax >= static_lb, ctname="cmax_static_lb")
+    min_in = {i: min(tt[j][i] for j in [0] + customers if j != i) for i in customers}
+    min_ret = min(tt[i][0] for i in customers)
     for v in trucks:
+        # Each served customer costs its service time plus at least its
+        # cheapest incoming leg; each trip at least the cheapest return leg,
+        # and each trip after the first a depot reception.
+        mdl.add_constraint(
+            cmax >= mdl.sum((s + min_in[i]) * y[v, m, p, i] for m in truck_trips for p in positions if slot_ok(m, p) for i in customers)
+            + inst.resupply_time * mdl.sum(rs[v, m, p] for m in truck_trips for p in positions if slot_ok(m, p))
+            + mdl.sum((min_ret + inst.depot_receive) * trip_on[v, m] for m in truck_trips)
+            - inst.depot_receive * trip_on[v, 1],
+            ctname=f"cmax_workload_{v}",
+        )
         for m in truck_trips:
+            mdl.add_constraint(cmax >= truck_ret[v, m], ctname=f"cmax_ret_{v}_{m}")
             for p in positions:
-                for i in c1_nodes:
-                    for d in drones:
-                        for r in trip_slots:
-                            mdl.add_constraint(
-                                dr_dep[d, r] >= inst.nodes[i].release
-                                - big_m * (2 - b[v, m, p, i] - mdl.sum(w[d, r, v, m, p, h] for h in customers)),
-                                ctname=f"dr_release_{d}_{r}_{v}_{m}_{p}_{i}",
-                            )
-
-    for d in drones:
-        for r in trip_slots:
-            for v in trucks:
-                for m in truck_trips:
-                    for p in positions:
-                        for h in customers:
-                            ww = w[d, r, v, m, p, h]
-                            fly_out = inst.drone_time[0][h]
-                            fly_back = inst.drone_time[h][0]
-                            mdl.add_indicator(ww, dr_arr[d, r] == dr_dep[d, r] + fly_out, name=f"dr_arr_{d}_{r}_{v}_{m}_{p}_{h}")
-                            mdl.add_indicator(ww, dr_arr[d, r] >= arr[v, m, p], name=f"dr_no_wait_truck_{d}_{r}_{v}_{m}_{p}_{h}")
-                            # If h can be served with freight already onboard,
-                            # service precedes handover (the decoder's MD rule).
-                            own_h_from_drone = own_from_drone[v, m, p, h] if h in c1_nodes else 0
-                            mdl.add_constraint(
-                                dr_arr[d, r] >= arr[v, m, p] + inst.truck_service
-                                - big_m * (1 - ww + own_h_from_drone),
-                                ctname=f"serve_before_receive_{d}_{r}_{v}_{m}_{p}_{h}",
-                            )
-                            mdl.add_indicator(ww, dr_ret[d, r] == dr_arr[d, r] + inst.resupply_time + fly_back, name=f"dr_ret_flight_{d}_{r}_{v}_{m}_{p}_{h}")
-                            mdl.add_indicator(ww, dep[v, m, p] >= dr_arr[d, r] + inst.resupply_time, name=f"sync_after_drone_{d}_{r}_{v}_{m}_{p}_{h}")
-                            for i in c1_nodes:
-                                mdl.add_constraint(
-                                    dep[v, m, p] >= dr_arr[d, r] + inst.resupply_time + inst.truck_service
-                                    - big_m * (2 - ww - own_from_drone[v, m, p, i]),
-                                    ctname=f"own_receive_before_service_{d}_{r}_{v}_{m}_{p}_{h}_{i}",
-                                )
+                if slot_ok(m, p):
+                    mdl.add_constraint(
+                        cmax >= dep[v, m, p] + mdl.sum(tt[i][0] * y[v, m, p, i] for i in customers),
+                        ctname=f"cmax_slot_{v}_{m}_{p}",
+                    )
 
     mdl.minimize(cmax)
 
@@ -608,7 +672,7 @@ def print_solution(mdl, inst: Instance, solution=None) -> None:
                 for m in sets["truck_trips"]
                 for p in sets["positions"]
                 for h in sets["customers"]
-                if _val(w[d, r, v, m, p, h]) > 0.5
+                if _val(w[d, r, v, m, p]) > 0.5 and _val(y[v, m, p, h]) > 0.5
             ]
             if not targets:
                 continue
@@ -764,7 +828,7 @@ def heuristic_u10_num1_start() -> Dict[str, float]:
 
     for d, r, v, m, p, h in trip_assignments:
         values[f"trip_used_{d}_{r}"] = 1
-        values[f"w_{d}_{r}_{v}_{m}_{p}_{h}"] = 1
+        values[f"w_{d}_{r}_{v}_{m}_{p}"] = 1
 
     return values
 
@@ -822,7 +886,7 @@ def diverse_u10_start() -> Dict[str, float]:
 
     for d, r, v, m, p, h in trip_assignments:
         values[f"trip_used_{d}_{r}"] = 1
-        values[f"w_{d}_{r}_{v}_{m}_{p}_{h}"] = 1
+        values[f"w_{d}_{r}_{v}_{m}_{p}"] = 1
     return values
 
 

@@ -79,8 +79,7 @@ def extract_encoding(model):
                     (drone, sortie)
                     for drone in sets["drones"]
                     for sortie in sets["trip_slots"]
-                    for rendezvous in sets["customers"]
-                    if value(w[drone, sortie, truck, trip, pos, rendezvous]) > 0.5
+                    if value(w[drone, sortie, truck, trip, pos]) > 0.5
                 ]
                 drone, sortie = assignment[0] if assignment else (-1, -1)
                 timing = (-1.0, -1.0, -1.0) if drone < 0 else (

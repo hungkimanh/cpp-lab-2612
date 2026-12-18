@@ -86,9 +86,12 @@ def read_milp_solution(path,inst):
         match=re.fullmatch(r'y_(\d+)_(\d+)_(\d+)_(\d+)',name)
         if match:
             v,m,p,node=map(int,match.groups());visits[v,m].append((p,node))
-        match=re.fullmatch(r'w_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)',name)
+        # Slot-level w_d_r_v_m_p (current MILP.py); the rendezvous node is the
+        # y node at that stop. Older solutions carry it as a sixth index.
+        match=re.fullmatch(r'w_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)(?:_(\d+))?',name)
         if match:
-            d,r,v,m,p,node=map(int,match.groups());targets[v,m,p]=(d,r,node)
+            d,r,v,m,p=map(int,match.groups()[:5]);node=match[6]
+            targets[v,m,p]=(d,r,None if node is None else int(node))
     routes=[]
     c1=[n.idx for n in inst.nodes[1:] if n.typ=='D']
     for v in range(inst.num_trucks):
@@ -100,7 +103,7 @@ def read_milp_solution(path,inst):
                 stop={'node':node,'packages':[i for i in c1 if val('drone_pkg',v,m,p,i)>.5]}
                 if (v,m,p) in targets:
                     d,r,h=targets[v,m,p]
-                    if h!=node:raise ValueError('rendezvous differs from truck node')
+                    if h is not None and h!=node:raise ValueError('rendezvous differs from truck node')
                     stop['drone']={'id':d,'trip':r,'depart':val('dr_dep',d,r),
                                    'arrive':val('dr_arr',d,r),'return':val('dr_ret',d,r)}
                 route.append(stop)
