@@ -1,9 +1,10 @@
 # MILP (goi_MILP_sinh_vien/MILP.py, unchanged) on the 240-instance set built on
 # the Pina-Pardo et al. (2024) EJOR instances: Instance/U_<n>_<beta>_Num_<k>_pd.txt
 # with demand column, depot and Q_T taken from params.csv.
-# One job per instance; CPLEX is installed from the CPLEX_STUDIO_ARCHIVE_URL secret
-# and used through its Python API (docplex), so MILP.py solves in-process.
-# scripts/run_milp_v2.py only adds CPLEX memory caps and prints solve details.
+# One job per instance; CPLEX is installed from the CPLEX_STUDIO_ARCHIVE_URL secret.
+# scripts/run_milp_v2.py lets MILP.py build its model with docplex, solves it with
+# the CPLEX CLI (with memory caps) and loads the values back, so MILP.py's own
+# polishing, schedule print and --out-sol run unchanged.
 name: MILP v2 - Pina 2024 set (params.csv)
 
 on:
@@ -116,7 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install licensed CPLEX and its Python API
+      - name: Install licensed CPLEX
         env:
           CPLEX_ARCHIVE_URL: ${{ secrets.CPLEX_STUDIO_ARCHIVE_URL }}
         run: |
@@ -153,26 +154,23 @@ jobs:
             *) echo "::error::Unrecognised CPLEX download (first bytes: $magic)."; exit 1 ;;
           esac
           rm -f "$download"
-          pyver=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
-          mapfile -t api < <(find "$cplex_dir" -type d -path "*/cplex/python/$pyver/x86-64_linux")
-          if [[ ${#api[@]} -ne 1 ]]; then
-            echo "::error::No CPLEX Python API for Python $pyver. Available:"
-            find "$cplex_dir" -maxdepth 5 -type d -path '*/cplex/python/*' | sort
+          # The Linux 22.1.2 Studio has no CPLEX Python API: docplex builds the
+          # model, the CLI solves it (scripts/run_milp_v2.py).
+          mapfile -t binaries < <(find "$cplex_dir" -type f -path '*/cplex/bin/x86-64_linux/cplex')
+          if [[ ${#binaries[@]} -ne 1 ]]; then
+            echo '::error::Expected exactly one Linux CPLEX executable.'
             exit 1
           fi
-          echo "PYTHONPATH=${api[0]}" >> "$GITHUB_ENV"
-          # A model above 1000 variables fails on the Community Edition: check the full version.
-          PYTHONPATH="${api[0]}" python3 - <<'PY' | tee results/cplex_version.txt
-          import cplex
-          c = cplex.Cplex(); c.set_results_stream(None); c.set_log_stream(None)
-          c.variables.add(obj=[1.0] * 1500, lb=[1.0] * 1500)
-          c.solve()
-          print('CPLEX', c.get_version(), 'full edition OK, obj', c.solution.get_objective_value())
-          PY
+          echo "MILP_CPLEX_BIN=${binaries[0]}" >> "$GITHUB_ENV"
+          "${binaries[0]}" -c quit | tee results/cplex_version.txt
+          if grep -qi 'Community Edition' results/cplex_version.txt; then
+            echo '::error::Provide the full academic CPLEX, not Community Edition.'
+            exit 1
+          fi
 
       - name: Smoke test on the 4-customer example
         run: |
-          python3 -u scripts/run_milp_v2.py goi_MILP_sinh_vien/vi_du_mini/MINI_4_pd.txt \
+          MILP_WORKDIR="$RUNNER_TEMP/smoke" python3 -u scripts/run_milp_v2.py goi_MILP_sinh_vien/vi_du_mini/MINI_4_pd.txt \
             --params goi_MILP_sinh_vien/vi_du_mini/params_mini.csv --r 5 --E 45 \
             --trucks 1 --drones 1 --max-truck-trips 1 --max-drone-trips 1 --time 30 --threads 1 \
             | tee results/smoke.log
