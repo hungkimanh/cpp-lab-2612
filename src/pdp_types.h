@@ -142,6 +142,7 @@ struct PDPData {
     double depotDroneLoadTime = 5.0;        // Drone loading time at depot (minutes)
     double allowedWait = 999999.0;              // Max truck waiting time for drone at rendezvous (minutes)
     bool allowC1CarryAcrossDepot = false;   // Original delivery-only benchmark permits this.
+    bool allowDepotReturn = true;           // false: single truck trip (TSPRD-DR, Pina-Pardo et al. 2021)
     int lspWorkers = 2;
 
     // === DISTANCE MATRICES ===

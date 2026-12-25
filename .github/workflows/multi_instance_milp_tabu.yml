@@ -129,13 +129,21 @@ jobs:
                   if len(selected) >= 128:
                       raise SystemExit('Select at most 128 unique instances per workflow run.')
                   rows = []
+                  capacity_line = ''
                   for line_number, line in enumerate(path.read_text(encoding='utf-8-sig').splitlines(), 1):
-                      if not line.strip() or line.lstrip().startswith('#'):
+                      if line.lstrip().startswith('#'):
+                          # Keep an instance capacity comment ("# capacity M_T=.. M_D=..").
+                          if re.fullmatch(r'#\s*capacity\s+M_T=[0-9]+\s+M_D=[0-9]+\s*', line.strip()):
+                              capacity_line = line.strip() + '\n'
+                          continue
+                      if not line.strip():
                           continue
                       row = line.split()
                       where = f'{relative}:{line_number}'
-                      if len(row) != 6 or row[3] not in {'D', 'P', 'DL'}:
-                          raise SystemExit(f'Expected six columns: id X Y type ready_time pair_id at {where}')
+                      if len(row) not in (6, 7) or row[3] not in {'D', 'P', 'DL'}:
+                          raise SystemExit(f'Expected 6 or 7 columns: id X Y type ready_time pair_id [demand] at {where}')
+                      if len(row) == 7 and (not re.fullmatch(r'[0-9]+', row[6]) or not 1 <= int(row[6]) <= 1000000):
+                          raise SystemExit(f'Demand must be a positive integer at {where}')
                       # C++ reads these fields as integers. Reject fractional or
                       # nonstandard numeric tokens instead of truncating data.
                       if any(not re.fullmatch(r'[+-]?[0-9]+', row[j]) for j in (0, 4, 5)):
@@ -161,7 +169,7 @@ jobs:
                       raise SystemExit(f'Instance must have 10-20 customers excluding the depot: {relative}')
                   if any(int(row[0]) != i for i, row in enumerate(rows, 1)):
                       raise SystemExit(f'Customer IDs must be consecutive 1..n, with depot 0 only at the start: {relative}')
-                  selected[relative] = {'rows': rows, 'removed_depot': removed_depot}
+                  selected[relative] = {'rows': rows, 'removed_depot': removed_depot, 'capacity_line': capacity_line}
 
           entries = []
           normalized_dir = Path(os.environ['RUNNER_TEMP']) / 'pdp-normalized-instances'
@@ -178,7 +186,7 @@ jobs:
               normalized_file = instance_id + '.txt'
               # Preserve customer order and all six field values. The generated
               # header is skipped by C++ and ignored as a comment by Python.
-              content = '# id X Y type ready_time pair_id\n' + ''.join(
+              content = data['capacity_line'] + '# id X Y type ready_time pair_id [demand]\n' + ''.join(
                   ' '.join(row) + '\n' for row in data['rows'])
               normalized_sha256 = hashlib.sha256(content.encode('utf-8')).hexdigest()
               (normalized_dir / normalized_file).write_bytes(content.encode('utf-8'))

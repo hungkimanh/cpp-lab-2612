@@ -24,6 +24,7 @@
 #include <filesystem>
 #include "pdp_memetic.h"
 #include <algorithm>
+#include <numeric>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -135,11 +136,25 @@ int main(int argc, char* argv[]) {
     int workers = std::max(1, int(std::thread::hardware_concurrency()));
     double certificateBound = -1;
     string algorithm = "adaptive", historyOutput;
+    // Timing overrides for other benchmarks; negative keeps the PDPData default.
+    double serviceTimeOverride = -1, droneLoadTimeOverride = -1;
+    bool singleTrip = false;
 
     for (int i = 2; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--check-diverse") {
             checkDiverse = true;
+            continue;
+        }
+        if (arg == "--single-trip") {
+            singleTrip = true;
+            continue;
+        }
+        if ((arg == "--service-time" || arg == "--drone-load-time") && i + 1 < argc) {
+            istringstream ss(argv[++i]);
+            double value = -1;
+            if (!(ss >> value) || value < 0) { cerr << arg << " must be a non-negative number\n"; return 1; }
+            (arg == "--service-time" ? serviceTimeOverride : droneLoadTimeOverride) = value;
             continue;
         }
         if ((arg == "--depot" || arg == "--iter" || arg == "--lsp" ||
@@ -189,11 +204,15 @@ int main(int argc, char* argv[]) {
     // Match MILP.py's automatic choice: unrestricted C1 carry is the
     // delivery-only/nonbinding-capacity benchmark policy. The extended
     // positional PDP policy requires C1 delivery before the next depot visit.
-    data.allowC1CarryAcrossDepot = data.truckCapacity >= data.numCustomers &&
+    data.allowC1CarryAcrossDepot =
+        accumulate(data.demands.begin(), data.demands.end(), 0L) <= data.truckCapacity &&
         all_of(data.nodeTypes.begin()+1,data.nodeTypes.end(),[](const string& type) { return type=="D"; });
     if (numDronesOverride >= 0) data.numDrones = numDronesOverride;
     if (numTrucksOverride > 0) data.numTrucks = numTrucksOverride;
-    data.droneCapacity = droneCapacityOverride;
+    if (droneCapacityOverride > 0) data.droneCapacity = droneCapacityOverride;  // else file value or auto
+    if (serviceTimeOverride >= 0) data.truckServiceTime = serviceTimeOverride;
+    if (droneLoadTimeOverride >= 0) data.depotDroneLoadTime = droneLoadTimeOverride;
+    data.allowDepotReturn = !singleTrip;
     data.lspWorkers = workers;
     showPDPInfo(data);
 

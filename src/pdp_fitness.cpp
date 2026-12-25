@@ -224,6 +224,9 @@ PDPSolution decode_solution(const SolutionEncoding& encoded, const PDPData& data
             const RouteStop& st = route[idx];
 
             if (st.node == 0) {
+                if (!data.allowDepotReturn && idx > 0 && idx + 1 < route.size()) {
+                    addPenalty(1e4, "Depot return not allowed in single-trip mode");
+                }
                 // Move to depot if needed
                 if (pos != data.depotIndex) {
                     const double travel = truckTravelMinutes(data, pos, data.depotIndex);

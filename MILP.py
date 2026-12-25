@@ -69,8 +69,9 @@ DEPOTS = {
 
 
 class Node:
-    def __init__(self, idx: int, x: float, y: float, typ: str, release: float, pair_id: int) -> None:
+    def __init__(self, idx: int, x: float, y: float, typ: str, release: float, pair_id: int, demand: int = 1) -> None:
         self.idx = idx
+        self.demand = demand
         self.x = x
         self.y = y
         self.typ = typ
@@ -121,31 +122,46 @@ def read_instance(path: Path, depot: str) -> Instance:
         raise ValueError(f"unknown depot mode: {depot}")
 
     dx, dy = DEPOTS[depot]
-    nodes = [Node(0, dx, dy, "DEPOT", 0.0, 0)]
+    nodes = [Node(0, dx, dy, "DEPOT", 0.0, 0, 0)]
+    file_caps: Dict[str, int] = {}
 
     with path.open("r", encoding="utf-8-sig") as f:
         for line_number, raw in enumerate(f, 1):
             line = raw.strip()
-            if not line or line.startswith("#"):
+            if not line:
+                continue
+            if line.startswith("#"):
+                # Optional capacities, e.g. "# capacity M_T=14 M_D=5".
+                for key in ("M_T", "M_D"):
+                    at = line.find(key + "=")
+                    if at >= 0:
+                        digits = ""
+                        for ch in line[at + len(key) + 1:]:
+                            if not ch.isdigit():
+                                break
+                            digits += ch
+                        file_caps[key] = int(digits)
                 continue
             parts = line.split()
             if parts[0] in {"ri", "id"}:
                 continue
             if len(parts) == 3:
                 release, x, y = map(float, parts)
-                file_id, typ, pair_id = len(nodes), "D", 0
-            elif len(parts) == 6:
+                file_id, typ, pair_id, demand = len(nodes), "D", 0, 1
+            elif len(parts) in (6, 7):
+                # optional 7th column: package demand (weight units, default 1)
                 file_id, x, y = int(parts[0]), float(parts[1]), float(parts[2])
                 typ, release, pair_id = parts[3], float(parts[4]), int(parts[5])
+                demand = int(parts[6]) if len(parts) == 7 else 1
                 if file_id == 0:
                     if len(nodes) != 1 or typ != "D" or release != 0 or pair_id != 0:
                         raise ValueError(f"invalid depot row at {path}:{line_number}")
                     continue
             else:
-                raise ValueError(f"expected 3 or 6 columns at {path}:{line_number}")
-            if file_id != len(nodes) or typ not in {"D", "P", "DL"} or release < 0 or not all(map(math.isfinite, (x, y, release))):
+                raise ValueError(f"expected 3, 6 or 7 columns at {path}:{line_number}")
+            if file_id != len(nodes) or typ not in {"D", "P", "DL"} or release < 0 or demand < 1 or not all(map(math.isfinite, (x, y, release))):
                 raise ValueError(f"invalid customer at {path}:{line_number}")
-            nodes.append(Node(file_id, x, y, typ, release, pair_id))
+            nodes.append(Node(file_id, x, y, typ, release, pair_id, demand))
 
     if len(nodes) <= 1:
         raise ValueError(f"no customers read from {path}")
@@ -161,6 +177,14 @@ def read_instance(path: Path, depot: str) -> Instance:
     inst = Instance(nodes=nodes, truck_time=truck_time, drone_time=drone_time)
     if len(nodes) - 1 > 20:
         inst.drone_capacity = 10
+    pair_demand: Dict[int, int] = {}
+    for node in nodes[1:]:
+        if node.typ in ("P", "DL") and pair_demand.setdefault(node.pair_id, node.demand) != node.demand:
+            raise ValueError(f"pickup and delivery of pair {node.pair_id} have different demands in {path}")
+    if "M_T" in file_caps:
+        inst.truck_capacity = file_caps["M_T"]
+    if "M_D" in file_caps:
+        inst.drone_capacity = file_caps["M_D"]
     return inst
 
 
@@ -182,7 +206,7 @@ def build_milp(
     max_truck_trips: Optional[int] = None,
 ):
     Model = require_docplex()
-    if all(node.typ == "D" for node in inst.nodes[1:]) and inst.truck_capacity >= len(inst.nodes)-1 and max_truck_trips is None:
+    if all(node.typ == "D" for node in inst.nodes[1:]) and inst.truck_capacity >= sum(node.demand for node in inst.nodes[1:]) and max_truck_trips is None:
         from paper_milp import build_paper_milp
         return build_paper_milp(inst, Model, time_limit or 3600, log_output)
     mdl = Model(name="truck_drone_resupply_pdp")
@@ -211,6 +235,7 @@ def build_milp(
     trip_slots = list(range(1, max(1, len(c1_nodes)) + 1))
     big_m = 100000.0
     n_customers = len(customers)
+    q = {node.idx: node.demand for node in inst.nodes[1:]}  # package weight
 
     def slot_ok(m: int, p: int) -> bool:
         # Trip m follows m-1 nonempty trips of the same truck, so it has at
@@ -344,7 +369,8 @@ def build_milp(
             total_drone_pkgs = mdl.sum(b[v, m, p, i] for p in positions for i in c1_nodes)
             for p in positions:
                 pkgs_at_p = mdl.sum(b[v, m, p, i] for i in c1_nodes)
-                mdl.add_constraint(pkgs_at_p <= inst.drone_capacity * rs[v, m, p], ctname=f"drone_cap_{v}_{m}_{p}")
+                weight_at_p = mdl.sum(q[i] * b[v, m, p, i] for i in c1_nodes)
+                mdl.add_constraint(weight_at_p <= inst.drone_capacity * rs[v, m, p], ctname=f"drone_cap_{v}_{m}_{p}")
                 mdl.add_constraint(pkgs_at_p >= rs[v, m, p], ctname=f"rs_has_pkg_{v}_{m}_{p}")
             mdl.add_constraint(total_drone_pkgs <= len(c1_nodes) * trip_on[v, m], ctname=f"drone_only_active_trip_{v}_{m}")
 
@@ -381,18 +407,18 @@ def build_milp(
     for v in trucks:
         for m in truck_trips:
             if m == 1:
-                mdl.add_constraint(load_start[v, m] == mdl.sum(load0[v, m, i] for i in c1_nodes), ctname=f"load_start_first_{v}")
+                mdl.add_constraint(load_start[v, m] == mdl.sum(q[i] * load0[v, m, i] for i in c1_nodes), ctname=f"load_start_first_{v}")
             else:
-                mdl.add_constraint(load_start[v, m] == load_end[v, m - 1] + mdl.sum(load0[v, m, i] for i in c1_nodes), ctname=f"load_start_carry_{v}_{m}")
+                mdl.add_constraint(load_start[v, m] == load_end[v, m - 1] + mdl.sum(q[i] * load0[v, m, i] for i in c1_nodes), ctname=f"load_start_carry_{v}_{m}")
             mdl.add_constraint(load_start[v, m] <= inst.truck_capacity * trip_on[v, m], ctname=f"truck_cap_start_{v}_{m}")
 
             for p in positions:
                 prev_load = load_start[v, m] if p == 1 else load_after[v, m, p - 1]
                 delta = (
-                    mdl.sum(y[v, m, p, i] for i in pickup_nodes)
-                    - mdl.sum(y[v, m, p, i] for i in delivery_nodes)
-                    - mdl.sum(y[v, m, p, i] for i in c1_nodes)
-                    + mdl.sum(b[v, m, p, i] for i in c1_nodes)
+                    mdl.sum(q[i] * y[v, m, p, i] for i in pickup_nodes)
+                    - mdl.sum(q[i] * y[v, m, p, i] for i in delivery_nodes)
+                    - mdl.sum(q[i] * y[v, m, p, i] for i in c1_nodes)
+                    + mdl.sum(q[i] * b[v, m, p, i] for i in c1_nodes)
                 )
                 mdl.add_constraint(load_after[v, m, p] >= prev_load + delta - big_m * (1 - used[v, m, p]), ctname=f"load_lb_{v}_{m}_{p}")
                 mdl.add_constraint(load_after[v, m, p] <= prev_load + delta + big_m * (1 - used[v, m, p]), ctname=f"load_ub_{v}_{m}_{p}")
@@ -400,7 +426,7 @@ def build_milp(
                 # If the drone brings the parcel served at this very stop,
                 # handover precedes service: that parcel is still onboard at
                 # the peak load, before delivery removes it.
-                mdl.add_constraint(load_after[v, m, p] + mdl.sum(own_from_drone[v, m, p, i] for i in c1_nodes)
+                mdl.add_constraint(load_after[v, m, p] + mdl.sum(q[i] * own_from_drone[v, m, p, i] for i in c1_nodes)
                                    <= inst.truck_capacity * used[v, m, p], ctname=f"truck_cap_handover_{v}_{m}_{p}")
 
             mdl.add_constraint(load_end[v, m] <= inst.truck_capacity * trip_on[v, m], ctname=f"load_end_cap_{v}_{m}")
@@ -413,8 +439,8 @@ def build_milp(
 
             # Only picked-up C2 freight may remain onboard across the depot.
             c2_carry = mdl.sum(
-                mdl.sum(y[v, r, p, p_node] for r in truck_trips if r <= m for p in positions)
-                - mdl.sum(y[v, r, p, dl_node] for r in truck_trips if r <= m for p in positions)
+                q[p_node] * mdl.sum(y[v, r, p, p_node] for r in truck_trips if r <= m for p in positions)
+                - q[p_node] * mdl.sum(y[v, r, p, dl_node] for r in truck_trips if r <= m for p in positions)
                 for p_node, dl_node in pair_map(inst).items()
             )
             mdl.add_constraint(load_end[v, m] == c2_carry, ctname=f"load_end_c2_only_{v}_{m}")
@@ -527,7 +553,8 @@ def build_milp(
         # Parcel i reaches the truck by depot loading (>= r_i + t_0i at i) or
         # by a drone at some stop h; d_0h + t_hi >= d_0i because the truck
         # (Manhattan, 30 km/h) is never faster than the drone (Euclid, 60 km/h).
-        reach = min(tt[0][i], inst.drone_time[0][i] + inst.resupply_time)
+        # A parcel heavier than the drone payload can only come by truck.
+        reach = tt[0][i] if q[i] > inst.drone_capacity else min(tt[0][i], inst.drone_time[0][i] + inst.resupply_time)
         static_lb = max(static_lb, inst.nodes[i].release + reach + s + tt[i][0])
     for p_node, dl_node in pair_map(inst).items():
         static_lb = max(static_lb, tt[0][p_node] + s + tt[p_node][dl_node] + s + tt[dl_node][0])

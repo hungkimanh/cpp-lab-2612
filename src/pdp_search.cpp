@@ -73,11 +73,14 @@ static SolutionEncoding reuseLoading(const PDPData& d, const VRPSolution& routes
         for (const auto& st : old[v]) {
             if (st.node == 0 || !pos[v].count(st.node)) continue;
             auto& target = enc[v][pos[v][st.node] + 1];
+            int load = 0;   // drone payload in demand units, not package count
+            for (int pkg : target.packages) load += d.demands[pkg];
             for (int pkg : st.packages)
                 if (pos[v].count(pkg) && pos[v][pkg] >= pos[v][st.node] &&
                     d.nodeTypes[pkg] == "D" && !supplied[pkg] &&
-                    int(target.packages.size()) < d.getDroneCapacity()) {
+                    load + d.demands[pkg] <= d.getDroneCapacity()) {
                     target.packages.push_back(pkg); supplied[pkg] = true;
+                    load += d.demands[pkg];
                 }
         }
         auto& load = enc[v][0].packages;

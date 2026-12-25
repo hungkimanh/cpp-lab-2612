@@ -174,8 +174,10 @@ LSPResult solveLSP(const PDPData& data,
     for (int v = 0; v < nT; ++v) {
         int m = (int)vrp[v].size();
         depot_return[v].resize(m);
-        for (int k = 1; k < m; ++k)
+        for (int k = 1; k < m; ++k) {
             depot_return[v][k] = cp.NewBoolVar();
+            if (!data.allowDepotReturn) cp.AddEquality(depot_return[v][k], 0);
+        }
     }
 
     // ---- Drone (RS) slot variables ----

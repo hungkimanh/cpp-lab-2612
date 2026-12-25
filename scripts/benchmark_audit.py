@@ -156,7 +156,9 @@ def replay(routes,inst,reported=None):
     def check(ok,message):
         if not ok: errors.append(message)
     check(len(routes)==inst.num_trucks,'wrong number of truck routes')
-    delivery_only=inst.truck_capacity>=len(inst.nodes)-1 and all(n.typ=='D' for n in inst.nodes[1:])
+    # package weights (7th instance column; 1 when absent)
+    weight=lambda pkgs: sum(getattr(inst.nodes[p],'demand',1) for p in pkgs)
+    delivery_only=inst.truck_capacity>=weight(range(1,len(inst.nodes))) and all(n.typ=='D' for n in inst.nodes[1:])
     for v,route in enumerate(routes):
         check(route and route[0]['node']==0 and route[-1]['node']==0,f'truck {v}: missing depot endpoint')
         t=0.0;previous=0;stock=set(); picked=set()
@@ -186,7 +188,7 @@ def replay(routes,inst,reported=None):
                         stock.discard(partner)
                     else:
                         check(h in stock,f'package missing at service {h}');stock.discard(h)
-                    check(len(stock)<=inst.truck_capacity,f'truck capacity after service at {h}')
+                    check(weight(stock)<=inst.truck_capacity,f'truck capacity after service at {h}')
                 # When the own parcel is already onboard, service precedes the
                 # handover. Capacity must follow this same physical chronology.
                 if packages and not own: serve_stock()
@@ -194,7 +196,7 @@ def replay(routes,inst,reported=None):
                     dr=stop.get('drone');check(dr is not None,f'missing drone at {h}')
                     if dr is None: continue
                     check(0<=dr['id']<inst.num_drones,f'invalid drone ID at {h}')
-                    check(len(packages)<=inst.drone_capacity,f'drone overload at {h}')
+                    check(weight(packages)<=inst.drone_capacity,f'drone overload at {h}')
                     check(len(packages)==len(set(packages)),f'duplicate package in sortie at {h}')
                     ready=arrival+(0 if own else service); fly=inst.drone_time[0][h]
                     check(dr['depart']+TOL>=max(inst.nodes[p].release for p in packages),f'drone release at {h}')
@@ -208,11 +210,11 @@ def replay(routes,inst,reported=None):
                         check(inst.nodes[p].typ=='D',f'C2 package {p} supplied by drone')
                         check(p not in stock,f'package {p} supplied twice')
                         sources[p]+=1;stock.add(p)
-                    check(len(stock)<=inst.truck_capacity,f'truck capacity before service at {h}')
+                    check(weight(stock)<=inst.truck_capacity,f'truck capacity before service at {h}')
                     sorties.append(dict(dr,truck=v,node=h,packages=packages))
                 else: depart=arrival+service
                 if not packages or own: serve_stock()
-            check(len(stock)<=inst.truck_capacity,f'truck capacity at {h}')
+            check(weight(stock)<=inst.truck_capacity,f'truck capacity at {h}')
             totals.update(travel=travel,service=service,handling=handling,waiting=wait)
             timeline.append({'truck':v,'stop':k,'node':h,'packages':json.dumps(packages),'arrival':arrival,
                              'travel':travel,'service':service,'handling':handling,'waiting':wait,'departure':depart})

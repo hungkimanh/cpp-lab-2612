@@ -361,6 +361,13 @@ static Route buildRouteWithResupply(
 
     // ---- Step 1: Initial depot load  ----
     vector<int> P0 = selectDepotLoad(customers, 0, t, onboard, data);
+    if (!data.allowDepotReturn) {
+        // Single trip: every package the route needs leaves on the truck now
+        // (the tabu/LSP layer later moves some of them to drone resupply).
+        P0.clear();
+        for (int c : customers)
+            if (customerNeedsPackage(data, c)) P0.push_back(c);
+    }
     enc.push_back(RouteStop(0, P0));
     for (int p : P0) {
         onboard.insert(p);
