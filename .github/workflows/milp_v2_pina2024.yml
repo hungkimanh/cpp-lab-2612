@@ -1,0 +1,260 @@
+# MILP (goi_MILP_sinh_vien/MILP.py, unchanged) on the 240-instance set built on
+# the Pina-Pardo et al. (2024) EJOR instances: Instance/U_<n>_<beta>_Num_<k>_pd.txt
+# with demand column, depot and Q_T taken from params.csv.
+# One job per instance; CPLEX is installed from the CPLEX_STUDIO_ARCHIVE_URL secret
+# and used through its Python API (docplex), so MILP.py solves in-process.
+# scripts/run_milp_v2.py only adds CPLEX memory caps and prints solve details.
+name: MILP v2 - Pina 2024 set (params.csv)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: 'Customer counts, space separated (10 15 20 30 40 50 75 100)'
+        type: string
+        default: '10 15 20'
+      betas:
+        description: 'Release-date levels beta, space separated'
+        type: string
+        default: '0.5 1.0 1.5'
+      nums:
+        description: 'Instance numbers k (Num_k), space separated'
+        type: string
+        default: '1 2 3 4 5 6 7 8 9 10'
+      r:
+        description: 'Truck capacity level from params.csv: 5, 10 or inf'
+        type: choice
+        default: '5'
+        options: ['5', '10', 'inf']
+      E:
+        description: 'Drone endurance in minutes (45 main, 60/90 sensitivity)'
+        type: choice
+        default: '45'
+        options: ['45', '60', '90']
+      time_limit:
+        description: 'CPLEX time limit per instance in seconds (max 19800)'
+        type: string
+        default: '18000'
+      max_truck_trips:
+        description: 'Maximum trips per truck (MILP.py default 3)'
+        type: string
+        default: '3'
+      threads:
+        description: 'CPLEX threads (a public runner has 4 vCPUs)'
+        type: string
+        default: '4'
+      max_parallel_jobs:
+        description: 'Maximum concurrent jobs'
+        type: choice
+        default: '20'
+        options: ['1', '2', '4', '8', '10', '20']
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      count: ${{ steps.m.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env:
+          SIZES: ${{ inputs.sizes }}
+          BETAS: ${{ inputs.betas }}
+          NUMS: ${{ inputs.nums }}
+          TL: ${{ inputs.time_limit }}
+          MTT: ${{ inputs.max_truck_trips }}
+          TH: ${{ inputs.threads }}
+        run: |
+          python3 - <<'PY'
+          import csv, json, os, re, sys
+          def ints(name, lo, hi):
+              v = os.environ[name].strip()
+              if not re.fullmatch(r'\d+', v) or not lo <= int(v) <= hi:
+                  sys.exit(f'::error::{name}={v!r} must be an integer in [{lo}, {hi}]')
+          ints('TL', 1, 19800); ints('MTT', 1, 20); ints('TH', 1, 64)
+          params = {row['instance'] for row in csv.DictReader(open('params.csv', encoding='utf-8-sig'))}
+          names = []
+          for n in os.environ['SIZES'].split():
+              for b in os.environ['BETAS'].split():
+                  for k in os.environ['NUMS'].split():
+                      name = f'U_{n}_{b}_Num_{k}_pd'
+                      path = f'Instance/{name}.txt'
+                      if not os.path.isfile(path):
+                          sys.exit(f'::error::missing {path}')
+                      if name not in params:
+                          sys.exit(f'::error::{name} not in params.csv')
+                      names.append(name)
+          if not names:
+              sys.exit('::error::no instance selected')
+          if len(names) > 256:
+              sys.exit(f'::error::{len(names)} jobs; GitHub allows at most 256 per matrix')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('matrix=' + json.dumps({'instance': names}) + '\n')
+              f.write(f'count={len(names)}\n')
+          print(len(names), 'instances:', ' '.join(names))
+          PY
+
+  milp:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel_jobs) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      INSTANCE: ${{ matrix.instance }}
+      R_LEVEL: ${{ inputs.r }}
+      E_MIN: ${{ inputs.E }}
+      TIME_LIMIT: ${{ inputs.time_limit }}
+      MAX_TRUCK_TRIPS: ${{ inputs.max_truck_trips }}
+      THREADS: ${{ inputs.threads }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install licensed CPLEX and its Python API
+        env:
+          CPLEX_ARCHIVE_URL: ${{ secrets.CPLEX_STUDIO_ARCHIVE_URL }}
+        run: |
+          mkdir -p results
+          if [[ -z "$CPLEX_ARCHIVE_URL" || "$CPLEX_ARCHIVE_URL" != https://* ]]; then
+            echo '::error::Set the CPLEX_STUDIO_ARCHIVE_URL secret.'
+            exit 1
+          fi
+          python3 -m pip install --disable-pip-version-check docplex==2.32.264
+          cplex_dir="$RUNNER_TEMP/cplex-studio"
+          mkdir -p "$cplex_dir"
+          download="$RUNNER_TEMP/cplex-download"
+          cookies="$RUNNER_TEMP/cplex-cookies.txt"
+          curl --fail --silent --show-error --location --retry 3 -c "$cookies" -b "$cookies" \
+            "$CPLEX_ARCHIVE_URL" -o "$download"
+          magic=$(head -c 4 "$download" | od -An -tx1 | tr -d ' \n')
+          if [[ "$magic" == 3c* && "$CPLEX_ARCHIVE_URL" == *google.com* ]]; then
+            if confirm_url=$(python3 scripts/gdrive_confirm_url.py "$download"); then
+              echo "::add-mask::$confirm_url"
+              curl --fail --silent --show-error --location --retry 3 -c "$cookies" -b "$cookies" \
+                "$confirm_url" -o "$download"
+              magic=$(head -c 4 "$download" | od -An -tx1 | tr -d ' \n')
+            fi
+          fi
+          rm -f "$cookies"
+          case "$magic" in
+            1f8b*) tar -xzf "$download" -C "$cplex_dir" ;;
+            2321*|7f454c46)
+              chmod +x "$download"
+              "$download" -i silent -DLICENSE_ACCEPTED=TRUE \
+                -DUSER_INSTALL_DIR="$cplex_dir/CPLEX_Studio" > "$RUNNER_TEMP/cplex-install.log" 2>&1 \
+                || { tail -n 50 "$RUNNER_TEMP/cplex-install.log"; echo '::error::Silent CPLEX installation failed.'; exit 1; } ;;
+            3c*) echo '::error::The CPLEX URL returned an HTML page, not a file.'; exit 1 ;;
+            *) echo "::error::Unrecognised CPLEX download (first bytes: $magic)."; exit 1 ;;
+          esac
+          rm -f "$download"
+          pyver=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
+          mapfile -t api < <(find "$cplex_dir" -type d -path "*/cplex/python/$pyver/x86-64_linux")
+          if [[ ${#api[@]} -ne 1 ]]; then
+            echo "::error::No CPLEX Python API for Python $pyver. Available:"
+            find "$cplex_dir" -maxdepth 5 -type d -path '*/cplex/python/*' | sort
+            exit 1
+          fi
+          echo "PYTHONPATH=${api[0]}" >> "$GITHUB_ENV"
+          # A model above 1000 variables fails on the Community Edition: check the full version.
+          PYTHONPATH="${api[0]}" python3 - <<'PY' | tee results/cplex_version.txt
+          import cplex
+          c = cplex.Cplex(); c.set_results_stream(None); c.set_log_stream(None)
+          c.variables.add(obj=[1.0] * 1500, lb=[1.0] * 1500)
+          c.solve()
+          print('CPLEX', c.get_version(), 'full edition OK, obj', c.solution.get_objective_value())
+          PY
+
+      - name: Smoke test on the 4-customer example
+        run: |
+          python3 -u scripts/run_milp_v2.py goi_MILP_sinh_vien/vi_du_mini/MINI_4_pd.txt \
+            --params goi_MILP_sinh_vien/vi_du_mini/params_mini.csv --r 5 --E 45 \
+            --trucks 1 --drones 1 --max-truck-trips 1 --max-drone-trips 1 --time 30 --threads 1 \
+            | tee results/smoke.log
+          grep -q 'polished C_max: 77.000000' results/smoke.log
+
+      - name: Solve with MILP.py
+        run: |
+          free -m | tee results/memory.txt
+          start=$(date +%s)
+          set +e
+          # Hard stop 20 minutes after the CPLEX limit so results are still uploaded.
+          MILP_WORKMEM=4096 MILP_TREEMEM=10000 MILP_WORKDIR="$RUNNER_TEMP" \
+          timeout --signal=INT --kill-after=120 $(( TIME_LIMIT + 1200 )) \
+          python3 -u scripts/run_milp_v2.py "Instance/$INSTANCE.txt" --params params.csv \
+            --r "$R_LEVEL" --E "$E_MIN" --time "$TIME_LIMIT" --threads "$THREADS" \
+            --max-truck-trips "$MAX_TRUCK_TRIPS" --out-sol "results/$INSTANCE.milp.sol" \
+            > results/milp.log 2>&1
+          code=$?
+          set -e
+          echo "exit=$code wall=$(( $(date +%s) - start ))" | tee results/exit.txt
+          tail -n 60 results/milp.log
+
+      - name: Summarize
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          t = open('results/milp.log', encoding='utf-8', errors='replace').read() if os.path.exists('results/milp.log') else ''
+          ex = open('results/exit.txt').read() if os.path.exists('results/exit.txt') else ''
+          g = lambda pat, s=t: (re.findall(pat, s) or [None])[-1]
+          rec = dict(instance=os.environ['INSTANCE'], r=os.environ['R_LEVEL'], E=os.environ['E_MIN'],
+                     time_limit=int(os.environ['TIME_LIMIT']), threads=int(os.environ['THREADS']),
+                     max_truck_trips=int(os.environ['MAX_TRUCK_TRIPS']))
+          m = re.search(r'Built MILP: n=(\d+), QT=([\d.e+]+), QD=([\d.]+), E=([\d.]+), depot=\(([^)]*)\), (\d+) chuyen/xe, (\d+) bien, (\d+) rang buoc; can duoi=([\d.]+)', t)
+          if m:
+              rec.update(n=int(m[1]), QT=float(m[2]), QD=float(m[3]), depot=m[5], vars=int(m[7]), cons=int(m[8]), static_lb=float(m[9]))
+          m = re.search(r'Raw incumbent C_max: ([\d.]+) \| polished C_max: ([\d.]+) \| best bound: ([\d.]+)', t)
+          if m:
+              rec.update(raw_cmax=float(m[1]), cmax=float(m[2]), best_bound=float(m[3]))
+              rec['gap_pct'] = round(100 * (rec['cmax'] - rec['best_bound']) / rec['cmax'], 4) if rec['cmax'] > 0 else None
+          rec['status'] = g(r'Search status: (.*)')
+          d = re.search(r'SOLVE_DETAILS time=([\d.]+) nodes=(\d+) gap=(\S+) status=(.*)', t)
+          if d:
+              rec.update(solve_time=float(d[1]), nodes=int(d[2]))
+          if 'No feasible solution found' in t:
+              rec['status'] = 'no incumbent: ' + (g(r'No feasible solution found by CPLEX within the limit\. (.*)') or '')
+          m = re.search(r'exit=(-?\d+) wall=(\d+)', ex)
+          if m:
+              rec.update(exit_code=int(m[1]), wall_s=int(m[2]))
+          rec['optimal'] = bool(rec.get('status') and 'optimal' in rec['status'] and 'time' not in rec['status'])
+          json.dump(rec, open('results/summary.json', 'w'), indent=1)
+          print(json.dumps(rec, indent=1))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: milpv2-${{ matrix.instance }}-r${{ inputs.r }}-E${{ inputs.E }}
+          path: results/
+          retention-days: 30
+
+  collect:
+    needs: milp
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: milpv2-*
+          path: all
+      - run: |
+          python3 - <<'PY'
+          import csv, glob, json
+          rows = [json.load(open(p)) for p in sorted(glob.glob('all/*/summary.json'))]
+          keys = ['instance', 'n', 'r', 'E', 'QT', 'QD', 'depot', 'vars', 'cons', 'static_lb', 'cmax', 'raw_cmax',
+                  'best_bound', 'gap_pct', 'optimal', 'status', 'solve_time', 'nodes', 'wall_s', 'exit_code',
+                  'time_limit', 'threads', 'max_truck_trips']
+          with open('milp_v2_summary.csv', 'w', newline='') as f:
+              w = csv.DictWriter(f, fieldnames=keys, extrasaction='ignore'); w.writeheader(); w.writerows(rows)
+          print(open('milp_v2_summary.csv').read())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: milp-v2-summary
+          path: milp_v2_summary.csv

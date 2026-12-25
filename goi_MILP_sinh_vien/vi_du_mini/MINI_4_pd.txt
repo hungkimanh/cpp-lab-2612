@@ -1,0 +1,5 @@
+# id X Y type ready_time pair_id demand
+1 6 10 D 0 0 4
+2 8 12 D 40 0 3
+3 4 13 P 0 1 2
+4 9 9 DL 0 1 2
