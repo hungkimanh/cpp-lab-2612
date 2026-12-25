@@ -272,15 +272,19 @@ jobs:
               raise SystemExit('Normalized instance checksum differs from the prepare job.')
           raw_lines = path.read_text(encoding='utf-8-sig').splitlines()
           # This header belongs to the workflow-generated copy, not the source.
-          if not raw_lines or raw_lines[0] != '# id X Y type ready_time pair_id':
+          if raw_lines and raw_lines[0].startswith('# capacity '):
+              raw_lines = raw_lines[1:]  # instance capacity line kept by the prepare job
+          if not raw_lines or raw_lines[0] != '# id X Y type ready_time pair_id [demand]':
               raise SystemExit('Invalid workflow-generated instance header.')
           rows = [line.split() for line in raw_lines
                   if line.strip() and not line.lstrip().startswith('#')]
           if not 10 <= len(rows) <= 20:
               raise SystemExit('Select exactly one instance with 10-20 customers.')
           for i, row in enumerate(rows, 1):
-              if len(row) != 6 or int(row[0]) != i or row[3] not in {'D', 'P', 'DL'}:
-                  raise SystemExit('Expected consecutive IDs 1..n and six-column PDP format.')
+              if len(row) not in (6, 7) or int(row[0]) != i or row[3] not in {'D', 'P', 'DL'}:
+                  raise SystemExit('Expected consecutive IDs 1..n and the 6/7-column PDP format.')
+              if len(row) == 7 and int(row[6]) < 1:
+                  raise SystemExit('Demand must be a positive integer.')
               if not all(math.isfinite(float(row[j])) for j in (1, 2)) or int(row[4]) < 0:
                   raise SystemExit('Coordinates must be finite; release times must be nonnegative integers.')
               int(row[5])
@@ -901,7 +905,7 @@ jobs:
                       raise ValueError('Shared input checksum differs from the solver input.')
                   customer_rows = [line.split() for line in raw.decode('utf-8-sig').splitlines()
                                    if line.strip() and not line.lstrip().startswith('#')]
-                  if len(customer_rows) != customers or any(len(row) != 6 or int(row[0]) != i
+                  if len(customer_rows) != customers or any(len(row) not in (6, 7) or int(row[0]) != i
                                                             for i, row in enumerate(customer_rows, 1)):
                       raise ValueError('Customer count/order differs from the benchmark identifier.')
                   if any(row[3] != 'D' or int(row[5]) != 0 for row in customer_rows):
